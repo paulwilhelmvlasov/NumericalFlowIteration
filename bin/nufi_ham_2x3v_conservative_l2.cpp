@@ -442,11 +442,11 @@ const double wmin_i = -6*pair_double_harris::vth, wmax_i = 6*pair_double_harris:
 
 
 // Careful: Electrons and ions must have the same underlying spatial (x,y) grid!
-const size_t Nx = 64;
-const size_t Ny = 128;
-const size_t Nu_e = 16;
-const size_t Nv_e = 16;
-const size_t Nw_e = 16;
+const size_t Nx = 16;
+const size_t Ny = 64;
+const size_t Nu_e = 8;
+const size_t Nv_e = 8;
+const size_t Nw_e = 8;
 const size_t Nu_i = Nu_e;
 const size_t Nv_i = Nv_e;
 const size_t Nw_i = Nw_e;
@@ -459,11 +459,11 @@ bool gauss_clean = false;
 bool with_filter = false;
 
 //size_t nt_restart = Nt + 1;
-size_t nt_restart = 50;
+size_t nt_restart = 5;
 const int spatial_restart_gauss = 0; // 0: velocity Galerkin + periodic spatial spline interpolation; 2-4: full 5D Galerkin.
 // Full 5D with spatial_gauss=2 costs four times as many expensive f evaluations.
 // Values below 4 use the same composite quadrature for the Galerkin mass matrix and right-hand side.
-const int velocity_restart_gauss = 3; // 3-point GL exactly integrates cubic splines times quadratic moments.
+const int velocity_restart_gauss = 2; // 3-point GL exactly integrates cubic splines times quadratic moments.
 // 4-point GL is required to integrate the full cubic x cubic mass matrix exactly.
 
 const size_t nx_r = Nx;

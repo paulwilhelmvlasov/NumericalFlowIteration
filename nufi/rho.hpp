@@ -711,7 +711,7 @@ real eval_f_nufi_ham_strang_HE_HB_Hf_HB_HE_1x2v(
         // 4) Undo first H_B(dt/2)
         {
             const real Bz     = eval<real, order>(x, &coeffs_Bz[(n - 1) * stride_t], conf);
-            const real dEy_dx = eval<real, order, 1>(x, &coeffs_Ey[n * stride_t], conf);
+            const real dEy_dx = eval<real, order, 1>(x, &coeffs_Ey[n * stride_t], conf); // Is this possibly the wrong time and should be (n-1)?
             const real Bz_star = Bz - real(0.5) * conf.dt * dEy_dx;
 
             const real theta = -real(0.5) * conf.dt * q_over_m * Bz_star;
@@ -731,8 +731,8 @@ real eval_f_nufi_ham_strang_HE_HB_Hf_HB_HE_1x2v(
 
         // 5) Undo first H_E(dt/2)
         {
-            const real Ex = eval<real, order>(x, &coeffs_Ex[n * stride_t], conf);
-            const real Ey = eval<real, order>(x, &coeffs_Ey[n * stride_t], conf);
+            const real Ex = eval<real, order>(x, &coeffs_Ex[n * stride_t], conf); // Is this possibly the wrong time and should be (n-1)?
+            const real Ey = eval<real, order>(x, &coeffs_Ey[n * stride_t], conf); // Is this possibly the wrong time and should be (n-1)?
 
             u -= real(0.5) * conf.dt * q_over_m * Ex;
             v -= real(0.5) * conf.dt * q_over_m * Ey;

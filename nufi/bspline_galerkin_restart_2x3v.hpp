@@ -25,15 +25,23 @@ struct cubic_bspline_axis {
     double a, b, h;
     size_t cells, n;
     bool periodic;
-    std::vector<double> knots;
+    std::vector<double> knots, cell_edges;
     arma::mat mass_inverse, collocation_inverse;
     std::array<arma::mat,5> discrete_mass_inverse;
     std::vector<std::array<double,3>> moments;
 
-    cubic_bspline_axis(double a_, double b_, size_t cells_, bool periodic_)
-        : a(a_), b(b_), h((b_-a_)/cells_), cells(cells_), n(cells_+(periodic_?0:3)), periodic(periodic_)
+    cubic_bspline_axis(double a_, double b_, size_t cells_, bool periodic_, std::vector<double> edges={})
+        : a(a_), b(b_), h((b_-a_)/cells_), cells(cells_), n(cells_+(periodic_?0:3)),
+          periodic(periodic_), cell_edges(std::move(edges))
     {
         if (!(b>a) || cells<4) throw std::invalid_argument("Cubic B-splines require at least four cells and a positive interval.");
+        if (!cell_edges.empty()) {
+            if (!periodic || cell_edges.size()!=cells+1 || cell_edges.front()!=a || cell_edges.back()!=b)
+                throw std::invalid_argument("Nonuniform knots require a periodic axis and cells+1 edges spanning [a,b].");
+            for (size_t i=1; i<cell_edges.size(); ++i)
+                if (!(cell_edges[i]>cell_edges[i-1]) || !std::isfinite(cell_edges[i]))
+                    throw std::invalid_argument("Periodic B-spline edges must be finite and strictly increasing.");
+        }
         if (!periodic) {
             knots.resize(n+4);
             for (size_t i=0; i<n+4; ++i)
@@ -67,7 +75,7 @@ struct cubic_bspline_axis {
         if (periodic) {
             arma::mat C(n,n,arma::fill::zeros);
             for (size_t i=0; i<n; ++i) {
-                const auto pt=basis_at(a+i*h);
+                const auto pt=basis_at(cell_start(i));
                 for (int k=0; k<4; ++k) C(i,pt.index[k])+=pt.basis[k];
             }
             if (!arma::inv(collocation_inverse,C)) throw std::runtime_error("Periodic cubic B-spline collocation matrix is singular.");
@@ -84,16 +92,44 @@ struct cubic_bspline_axis {
         throw std::invalid_argument("Supported Gauss orders are 1, 2, 3 and 4.");
     }
 
+    double cell_start(size_t cell) const { return cell_edges.empty() ? a+cell*h : cell_edges[cell]; }
+    double cell_end(size_t cell) const { return cell_edges.empty() ? a+(cell+1)*h : cell_edges[cell+1]; }
+
+    double periodic_edge(int j) const
+    {
+        const int c=static_cast<int>(cells);
+        const int cycle=j>=0 ? j/c : -((-j+c-1)/c);
+        const int index=j-cycle*c;
+        return cell_edges[index]+cycle*(b-a);
+    }
+
     bspline_quad_point basis_at(double x) const
     {
         if (periodic) {
             double t=std::fmod(x-a,b-a);
             if (t<0) t+=b-a;
-            const size_t cell=std::min(cells-1,size_t(t/h));
-            const double s=t/h-cell, s2=s*s, s3=s2*s;
-            bspline_quad_point pt{x,0,{(cell+cells-1)%cells,cell,(cell+1)%cells,(cell+2)%cells},
-                {(1-3*s+3*s2-s3)/6,(4-6*s2+3*s3)/6,(1+3*s+3*s2-3*s3)/6,s3/6}};
-            return pt;
+            if (cell_edges.empty()) {
+                const size_t cell=std::min(cells-1,size_t(t/h));
+                const double s=t/h-cell, s2=s*s, s3=s2*s;
+                return {x,0,{(cell+cells-1)%cells,cell,(cell+1)%cells,(cell+2)%cells},
+                    {(1-3*s+3*s2-s3)/6,(4-6*s2+3*s3)/6,(1+3*s+3*s2-3*s3)/6,s3/6}};
+            }
+            const double xx=a+t;
+            const size_t cell=std::min(cells-1,size_t(std::upper_bound(cell_edges.begin(),cell_edges.end(),xx)-cell_edges.begin()-1));
+            std::array<double,4> B{1,0,0,0},left{},right{};
+            for (int degree=1; degree<=3; ++degree) {
+                left[degree]=xx-periodic_edge(static_cast<int>(cell)+1-degree);
+                right[degree]=periodic_edge(static_cast<int>(cell)+degree)-xx;
+                double saved=0;
+                for (int j=0; j<degree; ++j) {
+                    const double denom=right[j+1]+left[degree-j];
+                    const double value=denom!=0 ? B[j]/denom : 0;
+                    B[j]=saved+right[j+1]*value;
+                    saved=left[degree-j]*value;
+                }
+                B[degree]=saved;
+            }
+            return {x,0,{(cell+cells-1)%cells,cell,(cell+1)%cells,(cell+2)%cells},B};
         }
         if (x<a || x>b) throw std::out_of_range("Velocity outside B-spline interval.");
         const double t=(x-a)/h;
@@ -122,9 +158,10 @@ struct cubic_bspline_axis {
         pts.reserve(cells*nq);
         for (size_t cell=0; cell<cells; ++cell)
         for (int k=0; k<nq; ++k) {
-            const double x=a+(cell+(nodes[k]+1)*0.5)*h;
+            const double lo=cell_start(cell),width=cell_end(cell)-lo;
+            const double x=lo+0.5*(nodes[k]+1)*width;
             auto pt=basis_at(x);
-            pt.weight=0.5*h*weights[k];
+            pt.weight=0.5*width*weights[k];
             pts.push_back(pt);
         }
         return pts;
@@ -145,16 +182,24 @@ public:
     const cubic_bspline_axis X,Y,U,V,W;
     size_t nx_r,ny_r,nu_r,nv_r,nw_r,size_x_r,size_v_r;
     arma::mat restart_matrix, copy_mat;
+    arma::vec spatial_weights;
 
     bspline_galerkin_2x3v(double xmin_,double xmax_,double ymin_,double ymax_,
                           double umin_,double umax_,double vmin_,double vmax_,double wmin_,double wmax_,
-                          size_t nx,size_t ny,size_t nu,size_t nv,size_t nw)
+                          size_t nx,size_t ny,size_t nu,size_t nv,size_t nw,
+                          std::vector<double> y_edges={})
         : xmin(xmin_),xmax(xmax_),ymin(ymin_),ymax(ymax_),umin(umin_),umax(umax_),
           vmin(vmin_),vmax(vmax_),wmin(wmin_),wmax(wmax_),
-          X(xmin,xmax,nx,true),Y(ymin,ymax,ny,true),U(umin,umax,nu,false),
+          X(xmin,xmax,nx,true),Y(ymin,ymax,ny,true,std::move(y_edges)),U(umin,umax,nu,false),
           V(vmin,vmax,nv,false),W(wmin,wmax,nw,false),
           nx_r(nx),ny_r(ny),nu_r(nu),nv_r(nv),nw_r(nw),size_x_r(X.n*Y.n),size_v_r(U.n*V.n*W.n),
-          restart_matrix(size_x_r,size_v_r,arma::fill::zeros),copy_mat(size_x_r,size_v_r,arma::fill::zeros) {}
+          restart_matrix(size_x_r,size_v_r,arma::fill::zeros),copy_mat(size_x_r,size_v_r,arma::fill::zeros),
+          spatial_weights(size_x_r,arma::fill::zeros)
+    {
+        for (size_t iy=0; iy<Y.n; ++iy)
+        for (size_t ix=0; ix<X.n; ++ix)
+            spatial_weights[ix+X.n*iy]=X.moments[ix][0]*Y.moments[iy][0];
+    }
 
     double cubic_interpolation_5d_streaming(double x,double y,double u,double v,double w) const
     {
@@ -179,7 +224,6 @@ public:
     std::array<double,5> global_moments(const arma::mat& coeff) const
     {
         std::array<double,5> out{};
-        const double xyweight=X.h*Y.h;
         for (size_t iw=0; iw<W.n; ++iw)
         for (size_t iv=0; iv<V.n; ++iv)
         for (size_t iu=0; iu<U.n; ++iu) {
@@ -188,10 +232,9 @@ public:
             const double factors[5]={u0*v0*w0,U.moments[iu][1]*v0*w0,u0*V.moments[iv][1]*w0,
                                      u0*v0*W.moments[iw][1],0.5*(U.moments[iu][2]*v0*w0+
                                      u0*V.moments[iv][2]*w0+u0*v0*W.moments[iw][2])};
-            // Sum spatial degrees of freedom; integration of each periodic spline = dx*dy.
-            double cs=0;
-            for (size_t row=0; row<size_x_r; ++row) cs+=coeff(row,col);
-            for (int k=0; k<5; ++k) out[k]+=xyweight*cs*factors[k];
+            // Integrate periodic spatial B-splines with their actual physical weights.
+            const double cs=arma::dot(spatial_weights,coeff.col(col));
+            for (int k=0; k<5; ++k) out[k]+=cs*factors[k];
         }
         return out;
     }
@@ -256,10 +299,10 @@ public:
                 const size_t ix=row%X.n,iy=row/X.n;
                 std::vector<double> values;
                 std::array<double,5> target{};
-                velocity_rhs(xmin+ix*X.h,ymin+iy*Y.h,values,target);
+                velocity_rhs(X.cell_start(ix),Y.cell_start(iy),values,target);
                 for (size_t j=0; j<size_v_r; ++j) rhs(row,j)=values[j];
                 #pragma omp critical(bspline_moments)
-                for (int k=0; k<5; ++k) measured[k]+=target[k]*X.h*Y.h;
+                for (int k=0; k<5; ++k) measured[k]+=target[k]*X.h*Y.moments[iy][0];
             }
         } else {
             // Genuine tensor-product 5D L2-Galerkin projection in phase space.
