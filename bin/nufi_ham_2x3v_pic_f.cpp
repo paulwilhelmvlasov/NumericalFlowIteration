@@ -1112,13 +1112,177 @@ void periodically_restarted_nufi_maxwell_lie_exact_fourier_integral_aligned(size
     std::cout << "Total simulation time " << total_time << " s." << std::endl;
 }
 
+// Post-process the saved six-component field history (Ex Ey Ez Bx By Bz).
+using field_block_t = std::array<std::vector<double>,6>;
+
+void read_field_block(std::ifstream& in, field_block_t& c, size_t stride)
+{
+    for (size_t i=0; i<stride; ++i)
+        for (size_t k=0; k<6; ++k) in >> c[k][i];
+}
+
+std::vector<size_t> output_steps(const std::vector<double>& times, double timestep)
+{
+    std::vector<size_t> steps;
+    for (double t:times) steps.push_back(std::llround(t/timestep));
+    std::sort(steps.begin(),steps.end());
+    steps.erase(std::unique(steps.begin(),steps.end()),steps.end());
+    return steps;
+}
+
+void write_matrix(const std::string& name, const arma::mat& values)
+{
+    std::ofstream out(name);
+    out << std::setprecision(17) << values;
+}
+
+template<size_t order>
+void current_rho_from_saved_coefficients(const std::string& filename,
+    const std::vector<double>& times, size_t nx, size_t ny, double timestep,
+    size_t nx_plot, size_t ny_plot)
+{
+    const auto steps=output_steps(times,timestep);
+    if (steps.empty()) return;
+    const size_t stride=(nx+order-1)*(ny+order-1);
+    config_t<double> conf(nx,ny,Nu_e,Nv_e,1,timestep,xmin,xmax,ymin,ymax,
+                          umin_e,umax_e,vmin_e,vmax_e,&f0);
+    std::ifstream in(filename);
+    field_block_t prev,curr;
+    for (size_t k=0; k<6; ++k) {
+        prev[k].resize(stride);
+        curr[k].resize(stride);
+    }
+    const double dx=(xmax-xmin)/nx_plot, dy=(ymax-ymin)/ny_plot;
+    size_t next=0;
+
+    for (size_t n=0; n<=steps.back(); ++n) {
+        read_field_block(in,curr,stride);
+        if (n==steps[next]) {
+            arma::mat rho(nx_plot,ny_plot), jx, jy, jz;
+            if (n>0) {
+                jx.set_size(nx_plot,ny_plot);
+                jy.set_size(nx_plot,ny_plot);
+                jz.set_size(nx_plot,ny_plot);
+            }
+            #pragma omp parallel for collapse(2)
+            for (size_t iy=0; iy<ny_plot; ++iy)
+            for (size_t ix=0; ix<nx_plot; ++ix) {
+                const double x=xmin+(ix+.5)*dx, y=ymin+(iy+.5)*dy;
+                auto value=[&](size_t k) { return eval<double,order>(x,y,curr[k].data(),conf); };
+                rho(ix,iy)=eval<double,order,1,0>(x,y,curr[0].data(),conf)
+                          +eval<double,order,0,1>(x,y,curr[1].data(),conf);
+                if (n==0) continue;
+                const double dEx=(value(0)-eval<double,order>(x,y,prev[0].data(),conf))/timestep;
+                const double dEy=(value(1)-eval<double,order>(x,y,prev[1].data(),conf))/timestep;
+                const double dEz=(value(2)-eval<double,order>(x,y,prev[2].data(),conf))/timestep;
+                jx(ix,iy)= eval<double,order,0,1>(x,y,prev[5].data(),conf)-dEx;
+                jy(ix,iy)=-eval<double,order,1,0>(x,y,prev[5].data(),conf)-dEy;
+                jz(ix,iy)= eval<double,order,1,0>(x,y,prev[4].data(),conf)
+                          -eval<double,order,0,1>(x,y,prev[3].data(),conf)-dEz;
+            }
+            const std::string t=std::to_string(n*timestep)+".txt";
+            write_matrix("rho_from_E_"+t,rho);
+            if (n>0) {
+                write_matrix("Jx_"+t,jx);
+                write_matrix("Jy_"+t,jy);
+                write_matrix("Jz_"+t,jz);
+            }
+            if (++next==steps.size()) break;
+        }
+        std::swap(prev,curr);
+    }
+}
+
+// Backward characteristics may leave the periodic spatial box.
+double periodic_f0_electron(double x, double y, double u, double v, double w)
+{
+    y=restart::particle_hat_2x3v::wrap(y,ymin,Ly);
+    return pair_double_harris::f0_electron(x,y,u,v,w);
+}
+
+double periodic_f0_ion(double x, double y, double u, double v, double w)
+{
+    y=restart::particle_hat_2x3v::wrap(y,ymin,Ly);
+    return pair_double_harris::f0_positron(x,y,u,v,w);
+}
+
+template<size_t order>
+void f_from_saved_coefficients(const std::string& filename,
+    const std::vector<double>& times, size_t nx, size_t ny, double timestep,
+    size_t nx_p, size_t ny_p, size_t nu_p, size_t nv_p, size_t nw_p)
+{
+    const auto steps=output_steps(times,timestep);
+    if (steps.empty()) return;
+    const size_t stride=(nx+order-1)*(ny+order-1);
+    config_t<double> ce(nx,ny,Nu_e,Nv_e,1,timestep,xmin,xmax,ymin,ymax,
+                        umin_e,umax_e,vmin_e,vmax_e,&f0);
+    config_t<double> ci(nx,ny,Nu_i,Nv_i,1,timestep,xmin,xmax,ymin,ymax,
+                        umin_i,umax_i,vmin_i,vmax_i,&f0);
+    ce.q=-1; ce.m=1; ce.f0_2x3v=periodic_f0_electron;
+    ci.q= 1; ci.m=1; ci.f0_2x3v=periodic_f0_ion;
+    std::ifstream in(filename);
+    field_block_t c;
+    for (auto& v:c) v.reserve((steps.back()+1)*stride);
+    const double dx=(xmax-xmin)/nx_p, dy=(ymax-ymin)/ny_p;
+    const double du=(umax_e-umin_e)/nu_p, dv=(vmax_e-vmin_e)/nv_p;
+    const double dw=(wmax_e-wmin_e)/nw_p;
+    size_t next=0;
+
+    for (size_t n=0; n<=steps.back(); ++n) {
+        for (size_t i=0; i<stride; ++i)
+            for (size_t k=0; k<6; ++k) {
+                double val=0;
+                in >> val;
+                c[k].push_back(val);
+            }
+        if (n!=steps[next]) continue;
+
+        arma::mat fe(nx_p*ny_p,nu_p*nv_p*nw_p), fi(nx_p*ny_p,nu_p*nv_p*nw_p);
+        #pragma omp parallel for collapse(2)
+        for (size_t iy=0; iy<ny_p; ++iy)
+        for (size_t ix=0; ix<nx_p; ++ix) {
+            const double x=xmin+(ix+.5)*dx, y=ymin+(iy+.5)*dy;
+            const size_t row=ix+nx_p*iy;
+            for (size_t iw=0; iw<nw_p; ++iw)
+            for (size_t iv=0; iv<nv_p; ++iv)
+            for (size_t iu=0; iu<nu_p; ++iu) {
+                const double u=umin_e+(iu+.5)*du, v=vmin_e+(iv+.5)*dv;
+                const double w=wmin_e+(iw+.5)*dw;
+                const size_t col=iu+nu_p*(iv+nv_p*iw);
+                fe(row,col)=redux_2x3v::eval_f_nufi_ham_lie_Hf_HB_HE_2x3v<double,order>(n,x,y,u,v,w,
+                    c[0],c[1],c[2],c[3],c[4],c[5],ce);
+                fi(row,col)=redux_2x3v::eval_f_nufi_ham_lie_Hf_HB_HE_2x3v<double,order>(n,x,y,u,v,w,
+                    c[0],c[1],c[2],c[3],c[4],c[5],ci);
+            }
+        }
+        const std::string t=std::to_string(n*timestep)+".txt";
+        write_matrix("f_electron_"+t,fe);
+        write_matrix("f_ion_"+t,fi);
+        if (++next==steps.size()) break;
+    }
+}
 
  } // namespace dim2
 
 } // namespace nufi
 
-int main()
+int main(int argc, char** argv)
 {
-    nufi::dim2::periodically_restarted_nufi_maxwell_lie_exact_fourier_integral_aligned<4>(64);
+    if (argc>1 && std::string(argv[1])=="--current") {
+        std::vector<double> times;
+        for (int i=8; i<argc; ++i) times.push_back(std::stod(argv[i]));
+        nufi::dim2::current_rho_from_saved_coefficients<4>(argv[2],times,
+            std::stoul(argv[3]),std::stoul(argv[4]),std::stod(argv[5]),
+            std::stoul(argv[6]),std::stoul(argv[7]));
+    } else if (argc>1 && std::string(argv[1])=="--f") {
+        std::vector<double> times;
+        for (int i=11; i<argc; ++i) times.push_back(std::stod(argv[i]));
+        nufi::dim2::f_from_saved_coefficients<4>(argv[2],times,
+            std::stoul(argv[3]),std::stoul(argv[4]),std::stod(argv[5]),
+            std::stoul(argv[6]),std::stoul(argv[7]),std::stoul(argv[8]),
+            std::stoul(argv[9]),std::stoul(argv[10]));
+    } else {
+        nufi::dim2::periodically_restarted_nufi_maxwell_lie_exact_fourier_integral_aligned<4>(64);
+    }
     return 0;
 }
