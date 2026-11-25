@@ -1206,10 +1206,16 @@ double periodic_f0_ion(double x, double y, double u, double v, double w)
     return pair_double_harris::f0_positron(x,y,u,v,w);
 }
 
+
 template<size_t order>
 void f_from_saved_coefficients(const std::string& filename,
     const std::vector<double>& times, size_t nx, size_t ny, double timestep,
-    size_t nx_p, size_t ny_p, size_t nu_p, size_t nv_p, size_t nw_p)
+    size_t nx_p, size_t ny_p, size_t nu_p, size_t nv_p, size_t nw_p,
+    double xmin_plot=xmin, double xmax_plot=xmax,
+    double ymin_plot=ymin, double ymax_plot=ymax,
+    double umin_plot=umin_e, double umax_plot=umax_e,
+    double vmin_plot=vmin_e, double vmax_plot=vmax_e,
+    double wmin_plot=wmin_e, double wmax_plot=wmax_e)
 {
     const auto steps=output_steps(times,timestep);
     if (steps.empty()) return;
@@ -1223,9 +1229,9 @@ void f_from_saved_coefficients(const std::string& filename,
     std::ifstream in(filename);
     field_block_t c;
     for (auto& v:c) v.reserve((steps.back()+1)*stride);
-    const double dx=(xmax-xmin)/nx_p, dy=(ymax-ymin)/ny_p;
-    const double du=(umax_e-umin_e)/nu_p, dv=(vmax_e-vmin_e)/nv_p;
-    const double dw=(wmax_e-wmin_e)/nw_p;
+    const double dx=(xmax_plot-xmin_plot)/nx_p, dy=(ymax_plot-ymin_plot)/ny_p;
+    const double du=(umax_plot-umin_plot)/nu_p, dv=(vmax_plot-vmin_plot)/nv_p;
+    const double dw=(wmax_plot-wmin_plot)/nw_p;
     size_t next=0;
 
     for (size_t n=0; n<=steps.back(); ++n) {
@@ -1241,13 +1247,13 @@ void f_from_saved_coefficients(const std::string& filename,
         #pragma omp parallel for collapse(2)
         for (size_t iy=0; iy<ny_p; ++iy)
         for (size_t ix=0; ix<nx_p; ++ix) {
-            const double x=xmin+(ix+.5)*dx, y=ymin+(iy+.5)*dy;
+            const double x=xmin_plot+(ix+.5)*dx, y=ymin_plot+(iy+.5)*dy;
             const size_t row=ix+nx_p*iy;
             for (size_t iw=0; iw<nw_p; ++iw)
             for (size_t iv=0; iv<nv_p; ++iv)
             for (size_t iu=0; iu<nu_p; ++iu) {
-                const double u=umin_e+(iu+.5)*du, v=vmin_e+(iv+.5)*dv;
-                const double w=wmin_e+(iw+.5)*dw;
+                const double u=umin_plot+(iu+.5)*du, v=vmin_plot+(iv+.5)*dv;
+                const double w=wmin_plot+(iw+.5)*dw;
                 const size_t col=iu+nu_p*(iv+nv_p*iw);
                 fe(row,col)=redux_2x3v::eval_f_nufi_ham_lie_Hf_HB_HE_2x3v<double,order>(n,x,y,u,v,w,
                     c[0],c[1],c[2],c[3],c[4],c[5],ce);
@@ -1275,12 +1281,26 @@ int main(int argc, char** argv)
             std::stoul(argv[3]),std::stoul(argv[4]),std::stod(argv[5]),
             std::stoul(argv[6]),std::stoul(argv[7]));
     } else if (argc>1 && std::string(argv[1])=="--f") {
+        using namespace nufi::dim2;
+        double xmin_plot=xmin, xmax_plot=xmax, ymin_plot=ymin, ymax_plot=ymax;
+        double umin_plot=umin_e, umax_plot=umax_e, vmin_plot=vmin_e, vmax_plot=vmax_e;
+        double wmin_plot=wmin_e, wmax_plot=wmax_e;
         std::vector<double> times;
-        for (int i=11; i<argc; ++i) times.push_back(std::stod(argv[i]));
-        nufi::dim2::f_from_saved_coefficients<4>(argv[2],times,
+        for (int i=11; i<argc; ++i) {
+            const std::string arg=argv[i];
+            if (arg=="--x") { xmin_plot=std::stod(argv[++i]); xmax_plot=std::stod(argv[++i]); }
+            else if (arg=="--y") { ymin_plot=std::stod(argv[++i]); ymax_plot=std::stod(argv[++i]); }
+            else if (arg=="--u") { umin_plot=std::stod(argv[++i]); umax_plot=std::stod(argv[++i]); }
+            else if (arg=="--v") { vmin_plot=std::stod(argv[++i]); vmax_plot=std::stod(argv[++i]); }
+            else if (arg=="--w") { wmin_plot=std::stod(argv[++i]); wmax_plot=std::stod(argv[++i]); }
+            else times.push_back(std::stod(arg));
+        }
+        f_from_saved_coefficients<4>(argv[2],times,
             std::stoul(argv[3]),std::stoul(argv[4]),std::stod(argv[5]),
             std::stoul(argv[6]),std::stoul(argv[7]),std::stoul(argv[8]),
-            std::stoul(argv[9]),std::stoul(argv[10]));
+            std::stoul(argv[9]),std::stoul(argv[10]),
+            xmin_plot,xmax_plot,ymin_plot,ymax_plot,
+            umin_plot,umax_plot,vmin_plot,vmax_plot,wmin_plot,wmax_plot);
     } else {
         nufi::dim2::periodically_restarted_nufi_maxwell_lie_exact_fourier_integral_aligned<4>(64);
     }

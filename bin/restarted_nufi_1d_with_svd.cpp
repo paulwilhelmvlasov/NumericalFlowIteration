@@ -144,10 +144,10 @@ void test_rsvd()
 namespace dim1
 {
 
-size_t Nx = 256;  // Number of grid points in physical space.
-size_t Nu = 256;  // Number of quadrature points in velocity space.
-double   dt = 1.0/10.0;  // Time-step size.
-size_t Nt = 100/dt;  // Number of time-steps.
+size_t Nx = 512;  // Number of grid points in physical space.
+size_t Nu = 512;  // Number of quadrature points in velocity space.
+double   dt = 1.0/5.0;  // Time-step size.
+size_t Nt = 50/dt;  // Number of time-steps.
 
 // Dimensions of physical domain.
 double x_min = 0;
@@ -160,12 +160,12 @@ double u_max = 10;
 
 size_t nx_r = Nx;
 size_t nu_r = Nu;
-size_t nt_restart = 20;
+size_t nt_restart = 1;
 //size_t nt_restart = Nt + 2;
 double dx_r = (x_max - x_min) / nx_r;
 double du_r = (u_max - u_min) / nu_r;
 
-size_t max_rank = 8;
+size_t max_rank = 1;
 double tol_rank = 1e-16;
 
 std::ofstream truncation_ranks_str;
@@ -183,8 +183,9 @@ real f0(real x, real u) noexcept
 	real alpha = 1e-2; // Linear Landau Damping or Two Stream instability
     //real alpha = 0.5; // Linear Landau Damping or Two Stream instability
 	real k = 0.5;
-    return 1.0 / std::sqrt(2.0 * M_PI) * u*u * std::exp(-0.5 * u*u) * (1 + alpha * std::cos(k*x)); // Two Stream Instability
-    //return 1.0 / std::sqrt(2.0 * M_PI) * exp(-0.5 * u*u) * (1 + alpha * cos(k*x)); // Landau Damping
+    
+    return 1.0 / std::sqrt(2.0 * M_PI) * exp(-0.5 * u*u) * (1 + alpha * cos(k*x)); // Landau Damping
+    //return 1.0 / std::sqrt(2.0 * M_PI) * u*u * std::exp(-0.5 * u*u) * (1 + alpha * std::cos(k*x)); // Two Stream Instability
 }
 
 template <typename real>
@@ -1638,7 +1639,7 @@ void run_restarted_simulation(bool with_svd_compression = true)
 
 int main()
 {
-	nufi::dim1::run_restarted_simulation<4>(false);
+	nufi::dim1::run_restarted_simulation<4>(true);
 
     //nufi::svd_magic::test_rsvd();
 }

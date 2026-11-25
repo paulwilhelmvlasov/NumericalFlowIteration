@@ -49,8 +49,8 @@ real maxwellian_1d(real u, real vth) noexcept
 template <typename real>
 real f0(real x, real u) noexcept
 {
-	//real alpha = 1e-2; // Linear Landau Damping or Two Stream instability
-	real alpha = 0.5; // Strong Landau Damping
+	real alpha = 1e-2; // Linear Landau Damping or Two Stream instability
+	//real alpha = 0.5; // Strong Landau Damping
 	real k = 0.5;
     //real k = 0.35;
     //return 1.0 / std::sqrt(2.0 * M_PI) * u*u * std::exp(-0.5 * u*u) * (1 + alpha * std::cos(k*x)); // Two Stream Instability
@@ -428,9 +428,9 @@ void run_simulation()
     using std::abs;
     using std::max;
 
-    size_t Nx = 1024;  // Number of grid points in physical space.
-    size_t Nu = 1024;  // Number of quadrature points in velocity space.
-    real   dt = 1.0/10.0;  // Time-step size.
+    size_t Nx = 256;  // Number of grid points in physical space.
+    size_t Nu = 256;  // Number of quadrature points in velocity space.
+    real   dt = 1.0/5.0;  // Time-step size.
     size_t Nt = 50/dt;  // Number of time-steps.
 
     // Dimensions of physical domain.
