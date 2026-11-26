@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
@@ -18,6 +19,11 @@
 #include <nufi/random.hpp>
 #include <nufi/rho.hpp>
 #include <nufi/stopwatch.hpp>
+
+// Select the benchmark here, or override with -DNUFI_USE_GEM=1.
+#ifndef NUFI_USE_GEM
+#define NUFI_USE_GEM 0
+#endif
 
 namespace nufi {
 
@@ -81,47 +87,152 @@ arma::Col<real> B0(real x, real y, real z)
     return arma::Col<real>({bx,by,0});
 }
 
+// Configuration values for the common driver.
+const double m_e = 1, m_i = 1;
+const double vth_e = vth, vth_i = vth;
+const double velocity_max_e = 6*vth, velocity_max_i = 6*vth;
+const double t_final = 1000;
+const size_t Nx = 16, Ny = 64;
+
+inline double maxwellian(double v, double, double mean) noexcept
+{
+    return maxwellian(v,mean); // Both species use the original pair-plasma vth.
+}
+
+inline double f0_ion(double x, double y, double u, double v, double w) noexcept
+{
+    return f0_positron(x,y,u,v,w);
+}
+
 } // namespace pair_double_harris
+
+
+// GEM parameters in NuFI units (c = epsilon0 = mu0 = 1, |q| = 1).
+// Two copies of the single Harris sheet, with opposite currents and periodic y.
+namespace gem_double_harris
+{
+
+const double m_e = 1;
+const double m_i = 25;
+const double n0 = 1;                     // Harris density per species, per sheet
+const double nb = 0.2*n0;
+const double di = std::sqrt(m_i/n0);
+const double de = std::sqrt(m_e/n0);
+const double vA = 1.0/20;                // Ion Alfven speed; c/vA = 20
+const double Bpeak = vA*std::sqrt(m_i*n0);
+const double Omega_ci = Bpeak/m_i;
+const double Lx = 25.6*di;
+const double Ly = 2*12.8*di;             // Double the transverse GEM domain
+const double a = 0.5*di;
+const double Ti_Te = 5;
+const double T_e = Bpeak*Bpeak/(2*n0*(1+Ti_Te));
+const double T_i = Ti_Te*T_e;
+const double vth_e = std::sqrt(T_e/m_e);
+const double vth_i = std::sqrt(T_i/m_i);
+const double drift_e = 2*T_e/(Bpeak*a);
+const double drift_i = 2*T_i/(Bpeak*a);
+const double psi0 = 0.1*Bpeak*di;        // GEM magnetic flux amplitude
+const double t_final = 40/Omega_ci;
+
+inline double sheet(double y, double centre) noexcept
+{
+    const double c = std::cosh((y-centre)/a);
+    return 1/(c*c);
+}
+
+inline double maxwellian(double v, double vth, double mean = 0) noexcept
+{
+    const double z = (v-mean)/vth;
+    return std::exp(-0.5*z*z)/(std::sqrt(2*M_PI)*vth);
+}
+
+double f0_electron(double x, double y, double u, double v, double w) noexcept
+{
+    const double h1 = sheet(y,0.25*Ly);
+    const double h2 = sheet(y,0.75*Ly);
+    return maxwellian(u,vth_e)*maxwellian(v,vth_e) *
+        (nb*maxwellian(w,vth_e) + n0*h1*maxwellian(w,vth_e,+drift_e)
+                               + n0*h2*maxwellian(w,vth_e,-drift_e));
+}
+
+double f0_ion(double x, double y, double u, double v, double w) noexcept
+{
+    const double h1 = sheet(y,0.25*Ly);
+    const double h2 = sheet(y,0.75*Ly);
+    return maxwellian(u,vth_i)*maxwellian(v,vth_i) *
+        (nb*maxwellian(w,vth_i) + n0*h1*maxwellian(w,vth_i,-drift_i)
+                               + n0*h2*maxwellian(w,vth_i,+drift_i));
+}
+
+template<typename real>
+arma::Col<real> E0(real x, real y, real z)
+{
+    return arma::Col<real>({0,0,0});
+}
+
+template<typename real>
+arma::Col<real> B0(real x, real y, real z)
+{
+    const real kx = 2*M_PI/Lx, ky = 2*M_PI/Ly;
+    // delta A_z = psi0*cos(kx*(x-Lx/2))*sin(ky*y).
+    // Opposite perturbations on the two sheets, with X-points at x=Lx/2.
+    const real phase = kx*(x-0.5*Lx);
+    const real bx = Bpeak*(std::tanh((y-0.25*Ly)/a) - std::tanh((y-0.75*Ly)/a) - 1)
+                  + psi0*ky*std::cos(phase)*std::cos(ky*y);
+    const real by = psi0*kx*std::sin(phase)*std::sin(ky*y);
+    return arma::Col<real>({bx,by,0});
+}
+
+// Velocity boxes from Allmann-Rahn et al. (2022), in c=1 units.
+const double velocity_max_e = 10*vA, velocity_max_i = 5*vA;
+// Coarse starting resolution; 256x256 gives dx=dy=0.5 de.
+const size_t Nx = 128, Ny = 128;
+
+} // namespace gem_double_harris
 
 
 namespace dim2 {
 
-// Pair-plasma double Harris reconnection.
-const double Lx = pair_double_harris::Lx;
+// Default: original pair-plasma setup. Compile with -DNUFI_USE_GEM=1 for GEM.
+#if NUFI_USE_GEM
+namespace initial_conditions = gem_double_harris;
+#else
+namespace initial_conditions = pair_double_harris;
+#endif
+
+const double Lx = initial_conditions::Lx;
 const double xmin = 0;
 const double xmax = Lx;
-const double Ly = pair_double_harris::Ly;
+const double Ly = initial_conditions::Ly;
 const double ymin = 0;
 const double ymax = Ly;
 
-const double umin_e = -6*pair_double_harris::vth, umax_e = 6*pair_double_harris::vth;
-const double vmin_e = -6*pair_double_harris::vth, vmax_e = 6*pair_double_harris::vth;
-const double wmin_e = -6*pair_double_harris::vth, wmax_e = 6*pair_double_harris::vth;
+const double umin_e = -initial_conditions::velocity_max_e, umax_e = initial_conditions::velocity_max_e;
+const double vmin_e = umin_e, vmax_e = umax_e;
+const double wmin_e = umin_e, wmax_e = umax_e;
 
-const double umin_i = -6*pair_double_harris::vth, umax_i = 6*pair_double_harris::vth;
-const double vmin_i = -6*pair_double_harris::vth, vmax_i = 6*pair_double_harris::vth;
-const double wmin_i = -6*pair_double_harris::vth, wmax_i = 6*pair_double_harris::vth;
-
+const double umin_i = -initial_conditions::velocity_max_i, umax_i = initial_conditions::velocity_max_i;
+const double vmin_i = umin_i, vmax_i = umax_i;
+const double wmin_i = umin_i, wmax_i = umax_i;
 
 // Careful: Electrons and ions must have the same underlying spatial (x,y) grid!
-const size_t Nx = 16;
-const size_t Ny = 64;
-const size_t Nu_e = 8;
-const size_t Nv_e = 8;
-const size_t Nw_e = 8;
+const size_t Nx = initial_conditions::Nx;
+const size_t Ny = initial_conditions::Ny;
+const size_t Nu_e = 16;
+const size_t Nv_e = Nu_e;
+const size_t Nw_e = Nu_e;
 const size_t Nu_i = Nu_e;
 const size_t Nv_i = Nv_e;
 const size_t Nw_i = Nw_e;
 const size_t steps_per_1 = 20;
-const double   dt = 1.0 / steps_per_1;
-const size_t Nt = 1000/dt;
+const double dt = 1.0/steps_per_1;
+const size_t Nt = std::llround(initial_conditions::t_final/dt);
 
 size_t nt_restart = 5;
-// Particle sampling and CSR cell widths follow a 64x128x8x8x8 grid.
-// The density cutoff reduces the actual count below this per-species ceiling.
+// Particle sampling and CSR cell widths.
 const size_t np_x = Nx, np_y = Ny;
 const size_t np_u = 8, np_v = 8, np_w = 8;
-const double particle_relative_density_cutoff = 1e-2;
+const double particle_relative_density_cutoff = 1e-3;
 
 std::unique_ptr<nufi::restart::particle_hat_2x3v> interpolant_electron;
 std::unique_ptr<nufi::restart::particle_hat_2x3v> interpolant_ion;
@@ -139,16 +250,24 @@ double eval_f_ion_with_interpolant(double x, double y, double u, double v, doubl
 // Four-dimensional marginal for the config_t constructor; the active
 // distribution and all field moments use f0_2x3v below.
 inline double f0(double x,double y,double u,double v) noexcept {
-    const double rho=pair_double_harris::nb+pair_double_harris::n0*(
-        pair_double_harris::sheet(y,0.25*Ly)+pair_double_harris::sheet(y,0.75*Ly));
-    return rho*pair_double_harris::maxwellian(u)*pair_double_harris::maxwellian(v);
+    const double rho=initial_conditions::nb+initial_conditions::n0*(
+        initial_conditions::sheet(y,0.25*Ly)+initial_conditions::sheet(y,0.75*Ly));
+    return rho*initial_conditions::maxwellian(u,initial_conditions::vth_e,0)*
+               initial_conditions::maxwellian(v,initial_conditions::vth_e,0);
+}
+
+inline double f0_i(double x,double y,double u,double v) noexcept {
+    const double rho=initial_conditions::nb+initial_conditions::n0*(
+        initial_conditions::sheet(y,0.25*Ly)+initial_conditions::sheet(y,0.75*Ly));
+    return rho*initial_conditions::maxwellian(u,initial_conditions::vth_i,0)*
+               initial_conditions::maxwellian(v,initial_conditions::vth_i,0);
 }
 
 template<typename real>
-arma::Col<real> E0(real x,real y,real z) { return pair_double_harris::E0(x,y,z); }
+arma::Col<real> E0(real x,real y,real z) { return initial_conditions::E0(x,y,z); }
 
 template<typename real>
-arma::Col<real> B0(real x,real y,real z) { return pair_double_harris::B0(x,y,z); }
+arma::Col<real> B0(real x,real y,real z) { return initial_conditions::B0(x,y,z); }
 
 template<typename real, size_t order>
 void do_stats_2x3v(size_t nt, double kinetic_energy, double entropy, std::ofstream& stat_file, 
@@ -418,7 +537,7 @@ void kinetic_energy_and_entropy_2x3v(size_t nt, std::ofstream& stat_file,
 config_t<double> conf_electron(Nx, Ny, Nu_e, Nv_e, Nt, dt, xmin, xmax, ymin, ymax, 
                         umin_e, umax_e, vmin_e, vmax_e, &f0);
 config_t<double> conf_ion(Nx, Ny, Nu_i, Nv_i, Nt, dt, xmin, xmax, ymin, ymax, 
-                        umin_i, umax_i, vmin_i, vmax_i, &f0);
+                        umin_i, umax_i, vmin_i, vmax_i, &f0_i);
                        
 inline int fourier_mode_1d(size_t m, size_t N)
 {
@@ -489,22 +608,25 @@ void periodically_restarted_nufi_maxwell_lie_exact_fourier_integral_aligned(size
     const size_t stride_t = stride_y*(Ny + order - 1);
 
     std::cout << "Start NuFI-Ham Vlasov-Maxwell-Solver with 2x3v redux." << std::endl;
-    // Set up the pair-plasma Maxwell and velocity quadrature grids.
+    std::cout << "Double Harris: mi/me=" << initial_conditions::m_i/initial_conditions::m_e
+              << ", Lx=" << Lx << ", Ly=" << Ly << ", B0=" << initial_conditions::Bpeak
+              << ", t_final=" << Nt*dt << '\n';
+    // Set up the electron and ion Maxwell and velocity quadrature grids.
     conf_electron = config_t<double>(Nx, Ny, Nu_e, Nv_e, Nt, dt, xmin, xmax, ymin, ymax, umin_e, umax_e, vmin_e, vmax_e, &f0);
     conf_electron.Nw = Nw_e;
     conf_electron.w_min = wmin_e;
     conf_electron.w_max = wmax_e;
     conf_electron.dw = (wmax_e - wmin_e) / Nw_e;
     conf_electron.q = -1;
-    conf_electron.m = 1;
+    conf_electron.m = initial_conditions::m_e;
 
-    conf_ion = config_t<double>(Nx, Ny, Nu_i, Nv_i, Nt, dt, xmin, xmax, ymin, ymax, umin_i, umax_i, vmin_i, vmax_i, &f0);
+    conf_ion = config_t<double>(Nx, Ny, Nu_i, Nv_i, Nt, dt, xmin, xmax, ymin, ymax, umin_i, umax_i, vmin_i, vmax_i, &f0_i);
     conf_ion.Nw = Nw_i;
     conf_ion.w_min = wmin_i;
     conf_ion.w_max = wmax_i;
     conf_ion.dw = (wmax_i - wmin_i) / Nw_i;
     conf_ion.q = 1;
-    conf_ion.m = conf_electron.m;
+    conf_ion.m = initial_conditions::m_i;
 
 
     std::cout << "Init helper variables." << std::endl;
@@ -577,7 +699,7 @@ void periodically_restarted_nufi_maxwell_lie_exact_fourier_integral_aligned(size
     const double invNxNy = 1.0 / static_cast<double>(Nx*Ny);
 
     // Initialise weighted markers only in populated spatial cells.
-    // Each marker carries f0(z)*dxdydudvdw, rescaled to exact species mass.
+    // Each marker carries f0(z)*dxdydudvdw, rescaled to exact species particle number.
     std::cout << "Initialise deterministic particle-hat representations: "
               << np_x << 'x' << np_y << 'x' << np_u << 'x' << np_v << 'x' << np_w
               << ", max markers/species = " << np_x*np_y*np_u*np_v*np_w << std::endl;
@@ -586,37 +708,37 @@ void periodically_restarted_nufi_maxwell_lie_exact_fourier_integral_aligned(size
     interpolant_ion=std::make_unique<restart::particle_hat_2x3v>(xmin,xmax,ymin,ymax,
         umin_i,umax_i,vmin_i,vmax_i,wmin_i,wmax_i,np_x,np_y,np_u,np_v,np_w);
     const auto density=[](double x,double y) {
-        return pair_double_harris::nb + pair_double_harris::n0*(
-            pair_double_harris::sheet(y,0.25*pair_double_harris::Ly)+
-            pair_double_harris::sheet(y,0.75*pair_double_harris::Ly));
+        return initial_conditions::nb + initial_conditions::n0*(
+            initial_conditions::sheet(y,0.25*initial_conditions::Ly)+
+            initial_conditions::sheet(y,0.75*initial_conditions::Ly));
     };
-    const double reference_density=pair_double_harris::nb+pair_double_harris::n0;
+    const double reference_density=initial_conditions::nb+initial_conditions::n0;
     const auto sheet_integral=[](double yc) {
-        return pair_double_harris::a*(
-            std::tanh((Ly-yc)/pair_double_harris::a)-
-            std::tanh((ymin-yc)/pair_double_harris::a));
+        return initial_conditions::a*(
+            std::tanh((Ly-yc)/initial_conditions::a)-
+            std::tanh((ymin-yc)/initial_conditions::a));
     };
-    const double mass_exact=Lx*(pair_double_harris::nb*Ly+pair_double_harris::n0*(
+    const double mass_exact=Lx*(initial_conditions::nb*Ly+initial_conditions::n0*(
         sheet_integral(0.25*Ly)+sheet_integral(0.75*Ly)));
 
-    interpolant_electron->initialise(pair_double_harris::f0_electron,density,
+    interpolant_electron->initialise(initial_conditions::f0_electron,density,
                                     particle_relative_density_cutoff,reference_density);
-    interpolant_ion->initialise(pair_double_harris::f0_positron,density,
+    interpolant_ion->initialise(initial_conditions::f0_ion,density,
                                particle_relative_density_cutoff,reference_density);
     const double mass_before_e=interpolant_electron->mass();
-    const double mass_before_p=interpolant_ion->mass();
+    const double mass_before_i=interpolant_ion->mass();
     const double factor_e=interpolant_electron->rescale_to_mass(mass_exact);
-    const double factor_p=interpolant_ion->rescale_to_mass(mass_exact);
+    const double factor_i=interpolant_ion->rescale_to_mass(mass_exact);
     // Use the rescaled particle representation from t=0, not only after ntr.
     conf_electron.f0_2x3v=eval_f_electron_with_interpolant;
     conf_ion.f0_2x3v=eval_f_ion_with_interpolant;
     std::cout << std::setprecision(16)
-              << "Particle counts (e,p): " << interpolant_electron->particles.size()
+              << "Particle counts (e,i): " << interpolant_electron->particles.size()
               << " " << interpolant_ion->particles.size() << "\n"
-              << "Exact species mass: " << mass_exact << "\n"
-              << "Before mass correction (e,p): " << mass_before_e << " " << mass_before_p << "\n"
-              << "Correction factors (e,p): " << factor_e << " " << factor_p << "\n"
-              << "Corrected masses (e,p): " << interpolant_electron->mass()
+              << "Exact species particle number: " << mass_exact << "\n"
+              << "Before mass correction (e,i): " << mass_before_e << " " << mass_before_i << "\n"
+              << "Correction factors (e,i): " << factor_e << " " << factor_i << "\n"
+              << "Corrected masses (e,i): " << interpolant_electron->mass()
               << " " << interpolant_ion->mass() << '\n';
 
     // Compute E(0) and B(0).
@@ -1080,7 +1202,7 @@ void periodically_restarted_nufi_maxwell_lie_exact_fourier_integral_aligned(size
             const double timer_fill_restart_matrix=timer.elapsed();
             timer.reset();
             std::cout << "Particle transport/index rebuild took " << timer_fill_restart_matrix << " s.\n";
-            std::cout << "Fixed particle masses (e,p): " << interpolant_electron->mass()
+            std::cout << "Fixed particle masses (e,i): " << interpolant_electron->mass()
                       << " " << interpolant_ion->mass() << '\n';
 
             #pragma omp parallel for
@@ -1197,13 +1319,13 @@ void current_rho_from_saved_coefficients(const std::string& filename,
 double periodic_f0_electron(double x, double y, double u, double v, double w)
 {
     y=restart::particle_hat_2x3v::wrap(y,ymin,Ly);
-    return pair_double_harris::f0_electron(x,y,u,v,w);
+    return initial_conditions::f0_electron(x,y,u,v,w);
 }
 
 double periodic_f0_ion(double x, double y, double u, double v, double w)
 {
     y=restart::particle_hat_2x3v::wrap(y,ymin,Ly);
-    return pair_double_harris::f0_positron(x,y,u,v,w);
+    return initial_conditions::f0_ion(x,y,u,v,w);
 }
 
 
@@ -1213,9 +1335,9 @@ void f_from_saved_coefficients(const std::string& filename,
     size_t nx_p, size_t ny_p, size_t nu_p, size_t nv_p, size_t nw_p,
     double xmin_plot=xmin, double xmax_plot=xmax,
     double ymin_plot=ymin, double ymax_plot=ymax,
-    double umin_plot=umin_e, double umax_plot=umax_e,
-    double vmin_plot=vmin_e, double vmax_plot=vmax_e,
-    double wmin_plot=wmin_e, double wmax_plot=wmax_e)
+    double umin_plot=NAN, double umax_plot=NAN,
+    double vmin_plot=NAN, double vmax_plot=NAN,
+    double wmin_plot=NAN, double wmax_plot=NAN)
 {
     const auto steps=output_steps(times,timestep);
     if (steps.empty()) return;
@@ -1223,15 +1345,23 @@ void f_from_saved_coefficients(const std::string& filename,
     config_t<double> ce(nx,ny,Nu_e,Nv_e,1,timestep,xmin,xmax,ymin,ymax,
                         umin_e,umax_e,vmin_e,vmax_e,&f0);
     config_t<double> ci(nx,ny,Nu_i,Nv_i,1,timestep,xmin,xmax,ymin,ymax,
-                        umin_i,umax_i,vmin_i,vmax_i,&f0);
-    ce.q=-1; ce.m=1; ce.f0_2x3v=periodic_f0_electron;
-    ci.q= 1; ci.m=1; ci.f0_2x3v=periodic_f0_ion;
+                        umin_i,umax_i,vmin_i,vmax_i,&f0_i);
+    ce.q=-1; ce.m=initial_conditions::m_e; ce.f0_2x3v=periodic_f0_electron;
+    ce.Nw=Nw_e; ce.w_min=wmin_e; ce.w_max=wmax_e; ce.dw=(wmax_e-wmin_e)/Nw_e;
+    ci.q= 1; ci.m=initial_conditions::m_i; ci.f0_2x3v=periodic_f0_ion;
+    ci.Nw=Nw_i; ci.w_min=wmin_i; ci.w_max=wmax_i; ci.dw=(wmax_i-wmin_i)/Nw_i;
     std::ifstream in(filename);
     field_block_t c;
     for (auto& v:c) v.reserve((steps.back()+1)*stride);
     const double dx=(xmax_plot-xmin_plot)/nx_p, dy=(ymax_plot-ymin_plot)/ny_p;
-    const double du=(umax_plot-umin_plot)/nu_p, dv=(vmax_plot-vmin_plot)/nv_p;
-    const double dw=(wmax_plot-wmin_plot)/nw_p;
+    // Missing bounds use the respective species' velocity domain.
+    auto bound=[](double requested, double fallback) { return std::isnan(requested)?fallback:requested; };
+    const double ue=bound(umin_plot,umin_e), ve=bound(vmin_plot,vmin_e), we=bound(wmin_plot,wmin_e);
+    const double ui=bound(umin_plot,umin_i), vi=bound(vmin_plot,vmin_i), wi=bound(wmin_plot,wmin_i);
+    const double due=(bound(umax_plot,umax_e)-ue)/nu_p, dve=(bound(vmax_plot,vmax_e)-ve)/nv_p;
+    const double dwe=(bound(wmax_plot,wmax_e)-we)/nw_p;
+    const double dui=(bound(umax_plot,umax_i)-ui)/nu_p, dvi=(bound(vmax_plot,vmax_i)-vi)/nv_p;
+    const double dwi=(bound(wmax_plot,wmax_i)-wi)/nw_p;
     size_t next=0;
 
     for (size_t n=0; n<=steps.back(); ++n) {
@@ -1252,12 +1382,10 @@ void f_from_saved_coefficients(const std::string& filename,
             for (size_t iw=0; iw<nw_p; ++iw)
             for (size_t iv=0; iv<nv_p; ++iv)
             for (size_t iu=0; iu<nu_p; ++iu) {
-                const double u=umin_plot+(iu+.5)*du, v=vmin_plot+(iv+.5)*dv;
-                const double w=wmin_plot+(iw+.5)*dw;
                 const size_t col=iu+nu_p*(iv+nv_p*iw);
-                fe(row,col)=redux_2x3v::eval_f_nufi_ham_lie_Hf_HB_HE_2x3v<double,order>(n,x,y,u,v,w,
+                fe(row,col)=redux_2x3v::eval_f_nufi_ham_lie_Hf_HB_HE_2x3v<double,order>(n,x,y,ue+(iu+.5)*due,ve+(iv+.5)*dve,we+(iw+.5)*dwe,
                     c[0],c[1],c[2],c[3],c[4],c[5],ce);
-                fi(row,col)=redux_2x3v::eval_f_nufi_ham_lie_Hf_HB_HE_2x3v<double,order>(n,x,y,u,v,w,
+                fi(row,col)=redux_2x3v::eval_f_nufi_ham_lie_Hf_HB_HE_2x3v<double,order>(n,x,y,ui+(iu+.5)*dui,vi+(iv+.5)*dvi,wi+(iw+.5)*dwi,
                     c[0],c[1],c[2],c[3],c[4],c[5],ci);
             }
         }
@@ -1283,8 +1411,8 @@ int main(int argc, char** argv)
     } else if (argc>1 && std::string(argv[1])=="--f") {
         using namespace nufi::dim2;
         double xmin_plot=xmin, xmax_plot=xmax, ymin_plot=ymin, ymax_plot=ymax;
-        double umin_plot=umin_e, umax_plot=umax_e, vmin_plot=vmin_e, vmax_plot=vmax_e;
-        double wmin_plot=wmin_e, wmax_plot=wmax_e;
+        double umin_plot=NAN, umax_plot=NAN, vmin_plot=NAN, vmax_plot=NAN;
+        double wmin_plot=NAN, wmax_plot=NAN;
         std::vector<double> times;
         for (int i=11; i<argc; ++i) {
             const std::string arg=argv[i];

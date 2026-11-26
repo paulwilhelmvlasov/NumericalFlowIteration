@@ -118,6 +118,7 @@ nufi_ham_2x3v_conservative_nonuniform_y_LDADD   = $(top_builddir)/nufi/libnufi.a
 nufi_ham_2x3v_conservative_nonuniform_y_LDADD  += $(BLAS_LIBS) -larmadillo -lgfortran -lfftw3 -lfftw3f
 
 nufi_ham_2x3v_pic_f_SOURCES = nufi_ham_2x3v_pic_f.cpp
+nufi_ham_2x3v_pic_f_CPPFLAGS = $(AM_CPPFLAGS) -DNUFI_USE_GEM=1
 nufi_ham_2x3v_pic_f_LDADD   = $(top_builddir)/nufi/libnufi.a 
 nufi_ham_2x3v_pic_f_LDADD  += $(BLAS_LIBS) -larmadillo -lgfortran -lfftw3 -lfftw3f
 
