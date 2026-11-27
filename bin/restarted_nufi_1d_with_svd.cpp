@@ -144,8 +144,8 @@ void test_rsvd()
 namespace dim1
 {
 
-size_t Nx = 512;  // Number of grid points in physical space.
-size_t Nu = 512;  // Number of quadrature points in velocity space.
+size_t Nx = 256;  // Number of grid points in physical space.
+size_t Nu = 256;  // Number of quadrature points in velocity space.
 double   dt = 1.0/5.0;  // Time-step size.
 size_t Nt = 50/dt;  // Number of time-steps.
 
@@ -165,7 +165,7 @@ size_t nt_restart = 1;
 double dx_r = (x_max - x_min) / nx_r;
 double du_r = (u_max - u_min) / nu_r;
 
-size_t max_rank = 1;
+size_t max_rank = 10;
 double tol_rank = 1e-16;
 
 std::ofstream truncation_ranks_str;
@@ -180,8 +180,8 @@ real maxwellian_1d(real u, real vth) noexcept
 template <typename real>
 real f0(real x, real u) noexcept
 {
-	real alpha = 1e-2; // Linear Landau Damping or Two Stream instability
-    //real alpha = 0.5; // Linear Landau Damping or Two Stream instability
+	//real alpha = 1e-2; // Linear Landau Damping or Two Stream instability
+    real alpha = 0.5; // Linear Landau Damping or Two Stream instability
 	real k = 0.5;
     
     return 1.0 / std::sqrt(2.0 * M_PI) * exp(-0.5 * u*u) * (1 + alpha * cos(k*x)); // Landau Damping

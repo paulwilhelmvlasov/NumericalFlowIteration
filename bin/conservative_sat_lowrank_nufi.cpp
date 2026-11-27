@@ -44,7 +44,7 @@ namespace dim1
 size_t Nx = 256;                 // Number of grid points in physical space.
 size_t Nu = 256;                 // Number of quadrature points in velocity space.
 double dt = 5e-3;                // SAT is more restrictive than the restarted NuFI run.
-size_t Nt = static_cast<size_t>(100.0 / dt);
+size_t Nt = static_cast<size_t>(50.0 / dt);
 
 double x_min = 0.0;
 double x_max = 4.0 * M_PI;
@@ -53,8 +53,8 @@ double Lx = x_max - x_min;
 double u_min = -10.0;
 double u_max = 10.0;
 
-size_t max_rank = 50;
-double tol_rank = 1e-2;
+size_t max_rank = 6;
+double tol_rank = 1e-16;
 
 size_t stat_every = 10;
 size_t f_output_every = 25*200;
@@ -69,8 +69,8 @@ enum class initial_condition_t
     twostream_1
 };
 
-initial_condition_t initial_condition = initial_condition_t::twostream_1;
-double alpha_landau = 1e-2;
+initial_condition_t initial_condition = initial_condition_t::landau;
+double alpha_landau = 5e-1;
 double alpha_twostream = 1e-3;
 double alpha_twostream_1 = 1e-2;
 double k_test = 0.5;

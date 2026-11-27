@@ -37,12 +37,14 @@ namespace nufi::dim1 {
 
 constexpr double pi = 3.14159265358979323846264338327950288;
 constexpr size_t Nx = 256, Nu = 256;
-constexpr double dt = 0.1, T = 50.0;
+constexpr double dt = 1.0/5.0, T = 50.0;
 constexpr size_t Nt = size_t(T/dt + 0.5);
 constexpr double x_min = 0.0, x_max = 4.0*pi, u_min = -10.0, u_max = 10.0;
-constexpr double alpha = 0.01, wave_number = 0.5;
+//constexpr double alpha = 0.01;
+constexpr double alpha = 0.5;
+constexpr double wave_number = 0.5;
 
-constexpr size_t restart_every = 100;
+constexpr size_t restart_every = 50;
 constexpr size_t fe_velocity_nodes = 256, fe_gauss_order = 4;
 constexpr size_t measurement_every = 1, nx_meas = 128;
 constexpr size_t measurement_gauss_order = 4, nv_meas_uniform = 512;
@@ -52,7 +54,7 @@ constexpr bool recompute_restart_field = false;
 // Matches the MATLAB constrained-f1 calculation; disable either independently.
 constexpr bool enforce_f1_initial_MJ = true;
 constexpr bool use_low_rank_compression = true;
-constexpr size_t lr_rank = 16; // Rank of f2; analytic f1 contributes three more terms.
+constexpr size_t lr_rank = 20; // Rank of f2; analytic f1 contributes three more terms.
 
 inline double wrap_x(double x, double length) noexcept
 {
@@ -62,7 +64,10 @@ inline double wrap_x(double x, double length) noexcept
 
 inline double f0(double x, double v) noexcept
 {
-    return (1.0+alpha*std::cos(wave_number*x))*v*v*std::exp(-0.5*v*v)/std::sqrt(2.0*pi);
+    // Landau damping
+    return (1.0+alpha*std::cos(wave_number*x))*std::exp(-0.5*v*v)/std::sqrt(2.0*pi); 
+    // Two Stream
+    //return (1.0+alpha*std::cos(wave_number*x))*v*v*std::exp(-0.5*v*v)/std::sqrt(2.0*pi);
 }
 
 struct GaussRule {
@@ -675,12 +680,12 @@ void run()
                       << " measured dM/M=" << std::abs(m.M-conf.Lx)/conf.Lx
                       << " |J|=" << std::abs(m.J) << " dH/H=" << errH << '\n';
         }
-        if(n==50 || n == 150 || n == 250 || n==350 || n == 450) {
+        /* if(n==50 || n == 150 || n == 250 || n==350 || n == 450) {
             std::ofstream conv_anal("conv_anal_" + std::to_string(n*conf.dt) + ".txt");
             measure_convergence<order>(
                 n,restart_every,8192,64,coeffs.get(),conf,
                 electric_energy,H0,conv_anal);
-        }
+        } */
         std::cout << "step " << n << "/" << Nt << ": " << timer.elapsed() << " s\n";
     }
 }
