@@ -147,7 +147,7 @@ namespace dim1
 size_t Nx = 256;  // Number of grid points in physical space.
 size_t Nu = 256;  // Number of quadrature points in velocity space.
 double   dt = 1.0/5.0;  // Time-step size.
-size_t Nt = 50/dt;  // Number of time-steps.
+size_t Nt = 100/dt;  // Number of time-steps.
 
 // Dimensions of physical domain.
 double x_min = 0;
@@ -160,13 +160,13 @@ double u_max = 10;
 
 size_t nx_r = Nx;
 size_t nu_r = Nu;
-size_t nt_restart = 1;
-//size_t nt_restart = Nt + 2;
+//size_t nt_restart = 50;
+size_t nt_restart = Nt + 2;
 double dx_r = (x_max - x_min) / nx_r;
 double du_r = (u_max - u_min) / nu_r;
 
-size_t max_rank = 10;
-double tol_rank = 1e-16;
+size_t max_rank = 40;
+double tol_rank = 1e-4;
 
 std::ofstream truncation_ranks_str;
 
@@ -180,12 +180,12 @@ real maxwellian_1d(real u, real vth) noexcept
 template <typename real>
 real f0(real x, real u) noexcept
 {
-	//real alpha = 1e-2; // Linear Landau Damping or Two Stream instability
-    real alpha = 0.5; // Linear Landau Damping or Two Stream instability
+	real alpha = 1e-2; // Linear Landau Damping or Two Stream instability
+    //real alpha = 0.5; // Linear Landau Damping or Two Stream instability
 	real k = 0.5;
     
-    return 1.0 / std::sqrt(2.0 * M_PI) * exp(-0.5 * u*u) * (1 + alpha * cos(k*x)); // Landau Damping
-    //return 1.0 / std::sqrt(2.0 * M_PI) * u*u * std::exp(-0.5 * u*u) * (1 + alpha * std::cos(k*x)); // Two Stream Instability
+    //return 1.0 / std::sqrt(2.0 * M_PI) * exp(-0.5 * u*u) * (1 + alpha * cos(k*x)); // Landau Damping
+    return 1.0 / std::sqrt(2.0 * M_PI) * u*u * std::exp(-0.5 * u*u) * (1 + alpha * std::cos(k*x)); // Two Stream Instability
 }
 
 template <typename real>
@@ -1452,6 +1452,68 @@ void restart_with_conservative_rsvd_compression_analytic_f1(
 }
 
 template <size_t order>
+void measure_convergence(size_t n, size_t ntr, size_t nx_baseline, size_t nv_baseline,
+                         double* coeffs, const config_t<double>& conf,
+                         double electric_energy, double H0, std::ostream& out,
+                         bool refine_x = false, size_t levels = 12)
+{
+    //constexpr size_t levels = 12;
+    const size_t last_restart = (n/ntr)*ntr;
+    const size_t local_nt = n-last_restart;
+
+    const double M0 = conf.Lx;
+    const double J0 = 0.0;
+
+    out << std::setprecision(16);
+    out << "# timestep " << n << ", time " << n*conf.dt
+        << ", last restart " << last_restart << '\n';
+    out << "# Nx Nv M J K H relative_mass_error momentum_error relative_energy_error\n";
+
+    for(size_t level = 0; level < levels; ++level) {
+        const size_t factor = size_t(1)<<level;
+        const size_t nx = refine_x ? nx_baseline*factor : nx_baseline;
+        const size_t nv = nv_baseline*factor;
+
+        const double dx = conf.Lx/nx;
+        const double dv = (u_max-u_min)/nv;
+
+        long double M = 0.0, J = 0.0, K = 0.0;
+
+        #pragma omp parallel for reduction(+:M,J,K) schedule(static)
+        for(std::ptrdiff_t ii = 0; ii < std::ptrdiff_t(nx); ++ii) {
+            const double x = conf.x_min+ii*dx;
+            long double mx = 0.0, jx = 0.0, kx = 0.0;
+
+            for(size_t j = 0; j < nv; ++j) {
+                const double v = u_min+(j+0.5)*dv;
+                const double f = periodic::eval_f<double,order>(
+                    local_nt,x,v,coeffs,conf);
+
+                mx += f;
+                jx += v*f;
+                kx += 0.5*v*v*f;
+            }
+
+            M += mx;
+            J += jx;
+            K += kx;
+        }
+
+        const double mass = dx*dv*double(M);
+        const double momentum = dx*dv*double(J);
+        const double kinetic = dx*dv*double(K);
+        const double H = kinetic+electric_energy;
+
+        out << nx << ' ' << nv << ' '
+            << mass << ' ' << momentum << ' ' << kinetic << ' ' << H << ' '
+            << (mass-M0)/M0 << ' '
+            << momentum-J0 << ' '
+            << (H-H0)/H0 << '\n';
+    }
+}
+
+
+template <size_t order>
 void run_restarted_simulation(bool with_svd_compression = true)
 {
     truncation_ranks_str.open("truncation_ranks.txt");
@@ -1502,7 +1564,7 @@ void run_restarted_simulation(bool with_svd_compression = true)
         total_time += timer_elapsed;
 
         double Emax = 0;
-        size_t plot_n_x = 512;
+        size_t plot_n_x = 2048;
         double dx_plot = conf.Lx / plot_n_x;
         for ( size_t i = 0; i <= plot_n_x; ++i )
         {
@@ -1549,7 +1611,7 @@ void run_restarted_simulation(bool with_svd_compression = true)
             }
         }
 
-        if(n % (10) == 0 && true){
+        if(n % (100*5) == 0 && true){
             size_t plot_n_u = plot_n_x;
             double du_plot = (conf.u_max - conf.u_min) / plot_n_u;
 
@@ -1613,6 +1675,14 @@ void run_restarted_simulation(bool with_svd_compression = true)
                             << entropy              << ";" << std::endl;
         }
 
+        /* double H0 = 18.84955592153877;
+        if(n==49 || n==149 || n==249 || n==499) {
+            std::ofstream conv_anal("conv_anal_" + std::to_string(n*conf.dt) + ".txt");
+            measure_convergence<order>(
+                n,nt_restart,32,32,coeffs_restart.get(),conf,
+                elec_energy,H0,conv_anal,true,10);
+        } */
+
         if(nt_r_curr == nt_restart)
     	{
             if(with_svd_compression)
@@ -1621,6 +1691,8 @@ void run_restarted_simulation(bool with_svd_compression = true)
                 //restart_with_conservative_rsvd_compression_5th_order<order>(nt_r_curr,n,coeffs_restart.get(),conf,total_time);
                 restart_with_rsvd_compression<order>(nt_r_curr,n,coeffs_restart.get(),conf,total_time, tol_rank, max_rank);
                 //restart_with_conservative_rsvd_compression<order>(nt_r_curr,n,coeffs_restart.get(),conf,total_time);
+
+                truncation_ranks_str << t << " " << U_s_r.n_cols << std::endl;
             } else {
                 restart_with_full_matrix<order>(nt_r_curr,n,coeffs_restart.get(),conf,total_time);
             }

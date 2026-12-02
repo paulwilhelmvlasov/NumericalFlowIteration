@@ -53,8 +53,8 @@ real f0(real x, real u) noexcept
 	//real alpha = 0.5; // Strong Landau Damping
 	real k = 0.5;
     //real k = 0.35;
-    //return 1.0 / std::sqrt(2.0 * M_PI) * u*u * std::exp(-0.5 * u*u) * (1 + alpha * std::cos(k*x)); // Two Stream Instability
-	return 1.0 / std::sqrt(2.0 * M_PI) * exp(-0.5 * u*u) * (1 + alpha * cos(k*x)); // Landau Damping
+    return 1.0 / std::sqrt(2.0 * M_PI) * u*u * std::exp(-0.5 * u*u) * (1 + alpha * std::cos(k*x)); // Two Stream Instability
+	//return 1.0 / std::sqrt(2.0 * M_PI) * exp(-0.5 * u*u) * (1 + alpha * cos(k*x)); // Landau Damping
 
     // Bump on tail Instability
     //return 1.0 / std::sqrt(2.0 * M_PI) * (1 + 0.04 * std::cos(0.3*x)) 
@@ -431,7 +431,7 @@ void run_simulation()
     size_t Nx = 256;  // Number of grid points in physical space.
     size_t Nu = 256;  // Number of quadrature points in velocity space.
     real   dt = 1.0/5.0;  // Time-step size.
-    size_t Nt = 50/dt;  // Number of time-steps.
+    size_t Nt = 100/dt;  // Number of time-steps.
 
     // Dimensions of physical domain.
     real x_min = 0;

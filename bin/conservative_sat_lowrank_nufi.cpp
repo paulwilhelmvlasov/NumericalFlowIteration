@@ -43,7 +43,7 @@ namespace dim1
 
 size_t Nx = 256;                 // Number of grid points in physical space.
 size_t Nu = 256;                 // Number of quadrature points in velocity space.
-double dt = 5e-3;                // SAT is more restrictive than the restarted NuFI run.
+double dt = 2e-3;                
 size_t Nt = static_cast<size_t>(50.0 / dt);
 
 double x_min = 0.0;
@@ -55,6 +55,9 @@ double u_max = 10.0;
 
 size_t max_rank = 6;
 double tol_rank = 1e-16;
+
+enum class time_integrator_t { ssprk3, sspml2 };
+time_integrator_t time_integrator = time_integrator_t::sspml2;
 
 size_t stat_every = 10;
 size_t f_output_every = 25*200;
@@ -553,11 +556,11 @@ void upwind5_u_zero_boundary_basis_into(
 }
 
 // -----------------------------------------------------------------------------
-// Vlasov RHS and SSPRK3.
+// Vlasov RHS and explicit time integrators.
 // -----------------------------------------------------------------------------
 
-// Reused SSPRK3 storage.  The largest concatenation is
-// state + stage + RHS(stage), hence at most 6*rmax columns.
+// Shared time-stepping workspace. Regular steps use at most 6*rmax
+// columns; the untruncated SSPRK2 start-up may temporarily use more.
 struct ssprk3_workspace
 {
     low_rank_state rhs;
@@ -788,6 +791,50 @@ void ssprk3_step_lr(
     std::swap(state.C, work.stage.C);
     std::swap(state.Ux, work.stage.Ux);
     std::swap(state.Uu, work.stage.Uu);
+}
+
+// SSPML2 history: before advancing from t^n, store f^{n-1} and f^{n-2}.
+struct sspml2_history
+{
+    low_rank_state previous;
+    low_rank_state older;
+};
+
+void sspml2_step_lr(
+    size_t n,
+    low_rank_state& state,
+    const operators_t& ops,
+    const conservative_truncation_data& trunc_data,
+    const config_t<double>& param,
+    const poisson<double>& poiss,
+    double tol,
+    size_t rmax,
+    ssprk3_workspace& work,
+    sspml2_history& history
+) {
+    vlasov_rhs_lr_into(state, ops, param, poiss, work.rhs, work);
+
+    if(n < 2)
+    {
+        // SSPRK2 start-up for f^1 and f^2, with no intermediate truncation.
+        lr_combine_into(work.stage, state, 1.0, work.rhs, param.dt);
+        vlasov_rhs_lr_into(work.stage, ops, param, poiss, work.rhs, work);
+        lr_combine_into(work.combined, state, 0.5, work.stage, 0.5,
+                        work.rhs, 0.5 * param.dt);
+    }
+    else
+    {
+        // SSPML2: f* = (f^{n-2} + 3*f^n)/4 + 3*dt*L(f^n)/2.
+        lr_combine_into(work.combined, history.older, 0.25, state, 0.75,
+                        work.rhs, 1.5 * param.dt);
+    }
+
+    conservative_truncation_lr_into(work.combined, ops, trunc_data, tol, rmax, work.stage);
+
+    // Rotate the compressed time levels without copying the factor matrices.
+    std::swap(history.older, history.previous);
+    std::swap(history.previous, state);
+    std::swap(state, work.stage);
 }
 
 // -----------------------------------------------------------------------------
@@ -1115,6 +1162,7 @@ void run_conservative_sat_simulation()
 
     low_rank_state state = initial_condition_lr(conf, ops, tol_rank, max_rank);
     ssprk3_workspace rk_work(conf.Nx, conf.Nu, max_rank);
+    sspml2_history ml_history;
 
     if(state.rank() == 0)
         throw std::runtime_error("Initial condition was truncated to zero. Decrease tol_rank.");
@@ -1154,16 +1202,12 @@ void run_conservative_sat_simulation()
 
         nufi::stopwatch<double> timer;
 
-        ssprk3_step_lr(
-            state,
-            ops,
-            trunc_data,
-            conf,
-            poiss,
-            tol_rank,
-            max_rank,
-            rk_work
-        );
+        if(time_integrator == time_integrator_t::sspml2)
+            sspml2_step_lr(n, state, ops, trunc_data, conf, poiss,
+                           tol_rank, max_rank, rk_work, ml_history);
+        else
+            ssprk3_step_lr(state, ops, trunc_data, conf, poiss,
+                          tol_rank, max_rank, rk_work);
 
         const double timer_elapsed = timer.elapsed();
         total_time += timer_elapsed;

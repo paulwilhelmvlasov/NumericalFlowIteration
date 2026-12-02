@@ -92,10 +92,10 @@ arma::mat restart_matrix;
 
 // Kormann's Streaming Weibel Instability
 //const double Lx = 2*M_PI/0.2;
-const double umin = -0.5;
+/* const double umin = -0.5;
 const double umax = 0.5;
 const double vmin = -1.2;
-const double vmax = 1.2;
+const double vmax = 1.2; */
 
 // Weak Landau
 /* const double Lx = 2*M_PI/0.5;
@@ -112,15 +112,15 @@ const double vmin = -5;
 const double vmax = 5; */
 
 // Paul & Fabio magnetic TSI (Filamentation instability) 
-/* const double trigger_k = 2;
+const double trigger_k = 2;
 const double Lx = 2*M_PI/trigger_k;
 const double umin = -1;
 const double umax = 1;
 const double vmin = -1.2;
-const double vmax = 1.2; */
+const double vmax = 1.2;
 
 // Fabio 1x2v shock
-const double Lx = electron_ion_shock::Lx;
+/* const double Lx = electron_ion_shock::Lx;
 const double umin_e = electron_ion_shock::umin_e;
 const double umax_e = electron_ion_shock::umax_e;
 const double vmin_e = electron_ion_shock::vmin_e;
@@ -128,7 +128,7 @@ const double vmax_e = electron_ion_shock::vmax_e;
 const double umin_i = electron_ion_shock::umin_i;
 const double umax_i = electron_ion_shock::umax_i;
 const double vmin_i = electron_ion_shock::vmin_i;
-const double vmax_i = electron_ion_shock::vmax_i;
+const double vmax_i = electron_ion_shock::vmax_i; */
 
 const size_t Nx = 128;
 
@@ -137,10 +137,10 @@ const size_t Nu = 64;
 const size_t Nv = 64;
 
 // For multi-species:
-const size_t Nu_e = 128;
-const size_t Nv_e = 128;
-const size_t Nu_i = 2048;
-const size_t Nv_i = 1024;
+const size_t Nu_e = Nx;
+const size_t Nv_e = Nx;
+const size_t Nu_i = 256;
+const size_t Nv_i = 256;
 
 const size_t steps_per_1 = 20;
 const double   dt = 1.0 / steps_per_1;

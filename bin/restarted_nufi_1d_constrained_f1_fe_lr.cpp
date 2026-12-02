@@ -9,8 +9,6 @@
  * Distributed under the GNU General Public License, version 3 or later.
  */
 
-// I think this was the final version, which was actually conservative in mass and momentum...
-
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -37,14 +35,14 @@ namespace nufi::dim1 {
 
 constexpr double pi = 3.14159265358979323846264338327950288;
 constexpr size_t Nx = 256, Nu = 256;
-constexpr double dt = 1.0/5.0, T = 50.0;
+constexpr double dt = 1.0/5.0, T = 100.0;
 constexpr size_t Nt = size_t(T/dt + 0.5);
 constexpr double x_min = 0.0, x_max = 4.0*pi, u_min = -10.0, u_max = 10.0;
 //constexpr double alpha = 0.01;
-constexpr double alpha = 0.5;
+constexpr double alpha = 0.01;
 constexpr double wave_number = 0.5;
 
-constexpr size_t restart_every = 50;
+constexpr size_t restart_every = 5;
 constexpr size_t fe_velocity_nodes = 256, fe_gauss_order = 4;
 constexpr size_t measurement_every = 1, nx_meas = 128;
 constexpr size_t measurement_gauss_order = 4, nv_meas_uniform = 512;
@@ -54,7 +52,8 @@ constexpr bool recompute_restart_field = false;
 // Matches the MATLAB constrained-f1 calculation; disable either independently.
 constexpr bool enforce_f1_initial_MJ = true;
 constexpr bool use_low_rank_compression = true;
-constexpr size_t lr_rank = 20; // Rank of f2; analytic f1 contributes three more terms.
+constexpr size_t lr_rank = 5; // Maximum rank of f2; analytic f1 contributes three more terms.
+constexpr double tol_rank = 1e-16; // Retain singular values s(i) > tol_rank*s(0).
 
 inline double wrap_x(double x, double length) noexcept
 {
@@ -65,9 +64,9 @@ inline double wrap_x(double x, double length) noexcept
 inline double f0(double x, double v) noexcept
 {
     // Landau damping
-    return (1.0+alpha*std::cos(wave_number*x))*std::exp(-0.5*v*v)/std::sqrt(2.0*pi); 
+    //return (1.0+alpha*std::cos(wave_number*x))*std::exp(-0.5*v*v)/std::sqrt(2.0*pi); 
     // Two Stream
-    //return (1.0+alpha*std::cos(wave_number*x))*v*v*std::exp(-0.5*v*v)/std::sqrt(2.0*pi);
+    return (1.0+alpha*std::cos(wave_number*x))*v*v*std::exp(-0.5*v*v)/std::sqrt(2.0*pi);
 }
 
 struct GaussRule {
@@ -423,7 +422,8 @@ RestartState build_restart(const VelocityFE& fe, const SpatialFE& spatial, doubl
         arma::mat P, Q;
         arma::vec s;
         if(!arma::svd_econ(P,s,Q,weighted)) throw std::runtime_error("FE-weighted SVD failed");
-        state.rank = std::min(lr_rank,size_t(s.n_elem));
+        state.rank = s.n_elem && s(0) > 0.0
+                   ? std::min(lr_rank,size_t(arma::accu(s > tol_rank*s(0)))) : 0;
         if(s.n_elem > state.rank)
             state.relative_error = arma::norm(s.tail(s.n_elem-state.rank),2)/
                                    std::max(arma::norm(s,2),std::numeric_limits<double>::epsilon());
@@ -455,7 +455,7 @@ RestartState build_restart(const VelocityFE& fe, const SpatialFE& spatial, doubl
     state.moment_free_defect = arma::norm(m2rows,"fro");
     state.Mtrap = dx*arma::accu(state.carrier_coeff*fe.carrier_mass_trap);
     if(compress && state.rank) state.Mtrap += dx*arma::accu(state.U*(state.V.t()*fe.mass_trap));
-    else state.Mtrap += dx*arma::accu(state.C2*fe.mass_trap);
+    else if(!compress) state.Mtrap += dx*arma::accu(state.C2*fe.mass_trap);
 
     // Reflection diagnostics at physical spline nodes, matching MATLAB.
     arma::mat Gnodes(fe.nv,3), Qnodes(fe.nv,fe.nv,arma::fill::zeros);
@@ -541,9 +541,9 @@ template <size_t order>
 void measure_convergence(size_t n, size_t ntr, size_t nx_baseline, size_t nv_baseline,
                          double* coeffs, const config_t<double>& conf,
                          double electric_energy, double H0, std::ostream& out,
-                         bool refine_x = false)
+                         bool refine_x = false, size_t levels = 12)
 {
-    constexpr size_t levels = 12;
+    //constexpr size_t levels = 12;
     const size_t last_restart = (n/ntr)*ntr;
     const size_t local_nt = n-last_restart;
 
@@ -631,20 +631,27 @@ void run()
     measured << "# t M J kinetic total_energy relative_M_error absolute_J_error relative_H_error\n";
     restarts << "# t source_dM source_J before_f1_dM before_f1_J f1_dM f1_J f2_M f2_J f2_K total_dM total_J proj_dM proj_dJ proj_dK rank lr_relative_error f2_moment_defect trap_dM symmetry symmetry1 symmetry2\n";
     std::cout << "Analytic f1 / cubic FE f2, constrained MJ=" << enforce_f1_initial_MJ
-              << ", rank(f2)=" << (use_low_rank_compression ? lr_rank : fe_velocity_nodes)
+              << ", max rank(f2)=" << (use_low_rank_compression ? lr_rank : fe_velocity_nodes)
+              << ", tol_rank=" << tol_rank
               << ", ntr=" << restart_every << '\n';
     size_t nt = 0;
     double H0 = std::numeric_limits<double>::quiet_NaN();
     const double initial_tail = conf.Lx*(std::erfc(u_max/std::sqrt(2.0))
         +std::sqrt(2.0/pi)*u_max*std::exp(-0.5*u_max*u_max));
     std::cout << "Initial excluded velocity-tail mass: " << initial_tail << '\n';
+
+    double elapsed_total_time = 0;
     for(size_t n = 0; n <= Nt; ++n) {
         nufi::stopwatch<double> timer;
+
         #pragma omp parallel for schedule(static)
-        for(std::ptrdiff_t i = 0; i < std::ptrdiff_t(conf.Nx); ++i)
+        for(std::ptrdiff_t i = 0; i < std::ptrdiff_t(conf.Nx); ++i){
             rho.get()[i] = periodic::eval_rho<double,order>(nt,size_t(i),coeffs.get(),conf);
+        }
+        
         double electric_energy = poiss.solve(rho.get());
         periodic::interpolate<double,order>(coeffs.get()+nt*stride,rho.get(),conf);
+        
         const bool at_restart = n > 0 && n%restart_every == 0;
         if(at_restart) {
             apply_restart<order>(nt,n,coeffs.get(),conf,fe,spatial,restarts);
@@ -658,6 +665,11 @@ void run()
         } else {
             ++nt;
         }
+
+        double time_step = timer.elapsed();
+        std::cout << "step " << n << "/" << Nt << ": " << time_step << " s\n";
+        elapsed_total_time += time_step;
+
         double Emax = 0.0;
         const size_t field_step = at_restart ? 0 : nt-1;
         for(size_t i = 0; i < 512; ++i) {
@@ -680,14 +692,53 @@ void run()
                       << " measured dM/M=" << std::abs(m.M-conf.Lx)/conf.Lx
                       << " |J|=" << std::abs(m.J) << " dH/H=" << errH << '\n';
         }
-        /* if(n==50 || n == 150 || n == 250 || n==350 || n == 450) {
+
+        bool plot_f_now = (n % (100*5) == 0);
+        size_t plot_n_x = 512;
+        size_t plot_n_u = plot_n_x;
+        double dx_plot = conf.Lx/plot_n_x;
+        double du_plot = (conf.u_max - conf.u_min) / plot_n_u;
+        double t = conf.dt*n;
+        arma::mat f_values;
+        if(plot_f_now){
+            f_values = arma::mat(plot_n_x,plot_n_u,arma::fill::zeros);
+        }
+
+        #pragma omp parallel for
+        for(size_t i = 0; i < plot_n_x; i++){
+            for(size_t j = 0; j < plot_n_u; j++){
+                double x = conf.x_min + i*dx_plot;
+                double u = conf.u_min + j*du_plot;
+                double f = periodic::eval_f<double,order>(nt, x, u, coeffs.get(), conf);
+
+                if(plot_f_now){
+                    f_values(i,j) = f;
+                }
+            }
+        }
+
+        if(plot_f_now){
+            std::ofstream f_str("f_" + std::to_string(t) + ".txt");
+            for(size_t i = 0; i < plot_n_x; i++){
+                for(size_t j = 0; j < plot_n_u; j++){
+                    double x = conf.x_min + i*dx_plot;
+                    double u = conf.u_min + j*du_plot;
+                    double f = f_values(i,j);
+                    f_str << x << " " << u << " " << f << std::endl;
+                }
+                f_str << std::endl;
+            }
+        }
+
+        /* if(n==49 || n==149 || n==249 || n==499) {
             std::ofstream conv_anal("conv_anal_" + std::to_string(n*conf.dt) + ".txt");
             measure_convergence<order>(
-                n,restart_every,8192,64,coeffs.get(),conf,
-                electric_energy,H0,conv_anal);
+                n,restart_every,32,32,coeffs.get(),conf,
+                electric_energy,H0,conv_anal,true,11);
         } */
-        std::cout << "step " << n << "/" << Nt << ": " << timer.elapsed() << " s\n";
     }
+    
+    std::cout << "Total sim time: " << elapsed_total_time << std::endl;
 }
 
 } // namespace nufi::dim1
