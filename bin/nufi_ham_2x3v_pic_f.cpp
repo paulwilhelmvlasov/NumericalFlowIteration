@@ -8,6 +8,9 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <limits>
+#include <initializer_list>
+#include <mpi.h>
 
 #include <armadillo>
 
@@ -216,9 +219,9 @@ const double vmin_i = umin_i, vmax_i = umax_i;
 const double wmin_i = umin_i, wmax_i = umax_i;
 
 // Careful: Electrons and ions must have the same underlying spatial (x,y) grid!
-const size_t Nx = initial_conditions::Nx;
-const size_t Ny = initial_conditions::Ny;
-const size_t Nu_e = 16;
+const size_t Nx = 16;
+const size_t Ny = 64;
+const size_t Nu_e = 12;
 const size_t Nv_e = Nu_e;
 const size_t Nw_e = Nu_e;
 const size_t Nu_i = Nu_e;
@@ -234,8 +237,43 @@ const size_t np_x = Nx, np_y = Ny;
 const size_t np_u = 8, np_v = 8, np_w = 8;
 const double particle_relative_density_cutoff = 1e-3;
 
-std::unique_ptr<nufi::restart::particle_hat_2x3v> interpolant_electron;
-std::unique_ptr<nufi::restart::particle_hat_2x3v> interpolant_ion;
+std::unique_ptr<nufi::restart::particle_hat_2x3v_mpi> interpolant_electron;
+std::unique_ptr<nufi::restart::particle_hat_2x3v_mpi> interpolant_ion;
+
+int mpi_rank=0;
+bool root() { return mpi_rank==0; }
+std::ofstream root_file(const std::string& name) {
+    return root()?std::ofstream(name):std::ofstream();
+}
+
+// For tensor-product B-splines, nonnegative basis functions sum to one.
+// Hence the maximum norm of the vector-valued coefficients bounds |E(x,y)|.
+inline double electric_bound(size_t n,size_t stride,const std::vector<double>& Ex,
+    const std::vector<double>& Ey,const std::vector<double>& Ez) {
+    double bound=0;
+    #pragma omp parallel for reduction(max:bound)
+    for (size_t i=n*stride; i<(n+1)*stride; ++i)
+        bound=std::max(bound,std::hypot(Ex[i],Ey[i],Ez[i]));
+    return bound;
+}
+
+// Replicated fields must be identical even if FFTW selects different plans
+// on different MPI ranks. Rank zero is authoritative for the spline coefficients.
+inline void synchronise_fields(size_t n,size_t stride,std::initializer_list<std::vector<double>*> fields) {
+    for (auto* field:fields)
+        for (size_t i=0; i<stride;) {
+            int count=int(std::min<size_t>(stride-i,std::numeric_limits<int>::max()));
+            MPI_Bcast(field->data()+n*stride+i,count,MPI_DOUBLE,0,MPI_COMM_WORLD);
+            i+=count;
+        }
+}
+
+// All ranks have identical field coefficients and use the same halo width.
+inline void prepare_halos(double integrated_E,double forecast_E=0) {
+    const double padding=1e-10; // floating-point allowance for rotations and shell boundaries
+    interpolant_electron->ensure_halo(integrated_E/initial_conditions::m_e+padding,forecast_E/initial_conditions::m_e+padding);
+    interpolant_ion->ensure_halo(integrated_E/initial_conditions::m_i+padding,forecast_E/initial_conditions::m_i+padding);
+}
 
 double eval_f_electron_with_interpolant(double x, double y, double u, double v, double w)
 {
@@ -428,8 +466,8 @@ void kinetic_energy_and_entropy_2x3v(size_t nt, std::ofstream& stat_file,
     arma::mat f_values_electron;
     arma::mat f_values_ion;
     if(plot_f){
-        f_values_electron.resize(nx_plot*ny_plot,nu_e_plot*nv_e_plot*nw_e_plot);
-        f_values_ion.resize(nx_plot*ny_plot,nu_i_plot*nv_i_plot*nw_i_plot);
+        f_values_electron.zeros(nx_plot*ny_plot,nu_e_plot*nv_e_plot*nw_e_plot);
+        f_values_ion.zeros(nx_plot*ny_plot,nu_i_plot*nv_i_plot*nw_i_plot);
     }
 
     double kin_energy_electron = 0;
@@ -443,12 +481,17 @@ void kinetic_energy_and_entropy_2x3v(size_t nt, std::ofstream& stat_file,
     double l2_norm_electron = 0;
     double l2_norm_ion = 0;
 
-    #pragma omp parallel for collapse(5) reduction(+:kin_energy_electron,entropy_electron,l1_norm_electron,l2_norm_electron,mass_electron)
+    std::vector<std::array<size_t,3>> local_e;
+    for (size_t iu=0; iu<nu_e_plot; ++iu)
+    for (size_t iv=0; iv<nv_e_plot; ++iv)
+    for (size_t iw=0; iw<nw_e_plot; ++iw)
+        if (interpolant_electron->shells.owns(umin_e+(iu+.5)*du_e_plot,vmin_e+(iv+.5)*dv_e_plot,wmin_e+(iw+.5)*dw_e_plot))
+            local_e.push_back({iu,iv,iw});
+    #pragma omp parallel for collapse(3) reduction(+:kin_energy_electron,entropy_electron,l1_norm_electron,l2_norm_electron,mass_electron)
     for(size_t ix = 0; ix < nx_plot; ix++)
     for(size_t iy = 0; iy < ny_plot; iy++)
-    for(size_t iu = 0; iu < nu_e_plot; iu++)
-    for(size_t iv = 0; iv < nv_e_plot; iv++)
-    for(size_t iw = 0; iw < nw_e_plot; iw++){
+    for(size_t a = 0; a < local_e.size(); ++a){
+        const auto [iu,iv,iw]=local_e[a];
         double x = xmin + (ix + 0.5)*dx_plot;
         double y = ymin + (iy + 0.5)*dy_plot;
         double u = umin_e + (iu + 0.5)*du_e_plot;
@@ -472,12 +515,17 @@ void kinetic_energy_and_entropy_2x3v(size_t nt, std::ofstream& stat_file,
         }
     }
 
-    #pragma omp parallel for collapse(5) reduction(+:kin_energy_ion,entropy_ion,l1_norm_ion,l2_norm_ion,mass_ion)
+    std::vector<std::array<size_t,3>> local_i;
+    for (size_t iu=0; iu<nu_i_plot; ++iu)
+    for (size_t iv=0; iv<nv_i_plot; ++iv)
+    for (size_t iw=0; iw<nw_i_plot; ++iw)
+        if (interpolant_ion->shells.owns(umin_i+(iu+.5)*du_i_plot,vmin_i+(iv+.5)*dv_i_plot,wmin_i+(iw+.5)*dw_i_plot))
+            local_i.push_back({iu,iv,iw});
+    #pragma omp parallel for collapse(3) reduction(+:kin_energy_ion,entropy_ion,l1_norm_ion,l2_norm_ion,mass_ion)
     for(size_t ix = 0; ix < nx_plot; ix++)
     for(size_t iy = 0; iy < ny_plot; iy++)
-    for(size_t iu = 0; iu < nu_i_plot; iu++)
-    for(size_t iv = 0; iv < nv_i_plot; iv++)
-    for(size_t iw = 0; iw < nw_i_plot; iw++){
+    for(size_t a = 0; a < local_i.size(); ++a){
+        const auto [iu,iv,iw]=local_i[a];
         double x = xmin + (ix + 0.5)*dx_plot;
         double y = ymin + (iy + 0.5)*dy_plot;
         double u = umin_i + (iu + 0.5)*du_i_plot;
@@ -501,6 +549,31 @@ void kinetic_energy_and_entropy_2x3v(size_t nt, std::ofstream& stat_file,
         }
     }
 
+    double sums[]={kin_energy_electron, entropy_electron, l1_norm_electron, l2_norm_electron, mass_electron, kin_energy_ion, entropy_ion, l1_norm_ion, l2_norm_ion, mass_ion};
+    MPI_Allreduce(MPI_IN_PLACE,sums,10,MPI_DOUBLE,MPI_SUM,MPI_COMM_WORLD);
+    kin_energy_electron=sums[0];
+    entropy_electron=sums[1];
+    l1_norm_electron=sums[2];
+    l2_norm_electron=sums[3];
+    mass_electron=sums[4];
+    kin_energy_ion=sums[5];
+    entropy_ion=sums[6];
+    l1_norm_ion=sums[7];
+    l2_norm_ion=sums[8];
+    mass_ion=sums[9];
+    if (plot_f) {
+        auto reduce_plot=[](arma::mat& m) {
+            // Chunk to the MPI int count limit; only rank zero receives the plot.
+            for (size_t i=0; i<m.n_elem;) {
+                int count=int(std::min<size_t>(m.n_elem-i,std::numeric_limits<int>::max()));
+                double* ptr=m.memptr()+i;
+                MPI_Reduce(root()?MPI_IN_PLACE:ptr,root()?ptr:nullptr,count,MPI_DOUBLE,MPI_SUM,0,MPI_COMM_WORLD);
+                i+=count;
+            }
+        };
+        reduce_plot(f_values_electron); reduce_plot(f_values_ion);
+    }
+
     double dplot_e = dx_plot*dy_plot*du_e_plot*dv_e_plot*dw_e_plot;
     double dplot_i = dx_plot*dy_plot*du_i_plot*dv_i_plot*dw_i_plot;
     kin_energy_electron *= 0.5*conf_electron.m*dplot_e;
@@ -517,7 +590,7 @@ void kinetic_energy_and_entropy_2x3v(size_t nt, std::ofstream& stat_file,
     kin_energy = kin_energy_electron + kin_energy_ion;
     entropy = entropy_electron + entropy_ion;
 
-    stat_file << std::fixed << std::setprecision(15) << t << " " << kin_energy << " " 
+    if (root()) stat_file << std::fixed << std::setprecision(15) << t << " " << kin_energy << " " 
                 << kin_energy_electron << " " << kin_energy_ion << " " 
                 << entropy << " " << entropy_electron << " " << entropy_ion 
                 << " " << l1_norm_electron << " " << l1_norm_ion << " " 
@@ -525,7 +598,7 @@ void kinetic_energy_and_entropy_2x3v(size_t nt, std::ofstream& stat_file,
                 << mass_electron << " " << mass_ion 
                 << std::endl;
 
-    if(plot_f){
+    if(plot_f && root()){
         std::ofstream f_electron_str("f_electron_" + std::to_string(t) + name_add + ".txt");
         f_electron_str << f_values_electron;
 
@@ -566,7 +639,7 @@ void write_coeffs_to_disk(size_t nt_r_curr, std::ofstream& coeff_str,
 // then E kick. Fields at time levels k-1 and k are stored in the interval.
 // This transports each stored marker over the WHOLE interval at restart only.
 template<size_t order>
-void transport_restart_particles(restart::particle_hat_2x3v& cloud, size_t n,
+void transport_restart_particles(restart::particle_hat_2x3v_mpi& cloud, size_t n,
     const std::vector<double>& cEx, const std::vector<double>& cEy, const std::vector<double>& cEz,
     const std::vector<double>& cBx, const std::vector<double>& cBy, const std::vector<double>& cBz,
     const config_t<double>& conf)
@@ -703,9 +776,9 @@ void periodically_restarted_nufi_maxwell_lie_exact_fourier_integral_aligned(size
     std::cout << "Initialise deterministic particle-hat representations: "
               << np_x << 'x' << np_y << 'x' << np_u << 'x' << np_v << 'x' << np_w
               << ", max markers/species = " << np_x*np_y*np_u*np_v*np_w << std::endl;
-    interpolant_electron=std::make_unique<restart::particle_hat_2x3v>(xmin,xmax,ymin,ymax,
+    interpolant_electron=std::make_unique<restart::particle_hat_2x3v_mpi>(xmin,xmax,ymin,ymax,
         umin_e,umax_e,vmin_e,vmax_e,wmin_e,wmax_e,np_x,np_y,np_u,np_v,np_w);
-    interpolant_ion=std::make_unique<restart::particle_hat_2x3v>(xmin,xmax,ymin,ymax,
+    interpolant_ion=std::make_unique<restart::particle_hat_2x3v_mpi>(xmin,xmax,ymin,ymax,
         umin_i,umax_i,vmin_i,vmax_i,wmin_i,wmax_i,np_x,np_y,np_u,np_v,np_w);
     const auto density=[](double x,double y) {
         return initial_conditions::nb + initial_conditions::n0*(
@@ -721,6 +794,8 @@ void periodically_restarted_nufi_maxwell_lie_exact_fourier_integral_aligned(size
     const double mass_exact=Lx*(initial_conditions::nb*Ly+initial_conditions::n0*(
         sheet_integral(0.25*Ly)+sheet_integral(0.75*Ly)));
 
+    interpolant_electron->shells.initialise(conf_electron);
+    interpolant_ion->shells.initialise(conf_ion);
     interpolant_electron->initialise(initial_conditions::f0_electron,density,
                                     particle_relative_density_cutoff,reference_density);
     interpolant_ion->initialise(initial_conditions::f0_ion,density,
@@ -732,14 +807,17 @@ void periodically_restarted_nufi_maxwell_lie_exact_fourier_integral_aligned(size
     // Use the rescaled particle representation from t=0, not only after ntr.
     conf_electron.f0_2x3v=eval_f_electron_with_interpolant;
     conf_ion.f0_2x3v=eval_f_ion_with_interpolant;
+    unsigned long long counts[]={interpolant_electron->n_owned,interpolant_ion->n_owned};
+    MPI_Allreduce(MPI_IN_PLACE,counts,2,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
+    const double corrected_e=interpolant_electron->mass(), corrected_i=interpolant_ion->mass();
     std::cout << std::setprecision(16)
-              << "Particle counts (e,i): " << interpolant_electron->particles.size()
-              << " " << interpolant_ion->particles.size() << "\n"
+              << "Global particle counts (e,i): " << counts[0]
+              << " " << counts[1] << "\n"
               << "Exact species particle number: " << mass_exact << "\n"
               << "Before mass correction (e,i): " << mass_before_e << " " << mass_before_i << "\n"
               << "Correction factors (e,i): " << factor_e << " " << factor_i << "\n"
-              << "Corrected masses (e,i): " << interpolant_electron->mass()
-              << " " << interpolant_ion->mass() << '\n';
+              << "Corrected masses (e,i): " << corrected_e
+              << " " << corrected_i << '\n';
 
     // Compute E(0) and B(0).
     std::cout << "Compute E(0) and B(0)." << std::endl;
@@ -775,19 +853,24 @@ void periodically_restarted_nufi_maxwell_lie_exact_fourier_integral_aligned(size
     std::cout << "Interpolate Bz(0)." << std::endl;
     interpolate<double, order>(coeffs_Bz.data(), Bz.data(), conf_electron);
 
+    synchronise_fields(0,stride_t,{&coeffs_Ex,&coeffs_Ey,&coeffs_Ez,&coeffs_Bx,&coeffs_By,&coeffs_Bz});
+    constexpr double halo_safety=1.5;
+    double integrated_E=0;
+    prepare_halos(0,halo_safety*nt_restart*dt*electric_bound(0,stride_t,coeffs_Ex,coeffs_Ey,coeffs_Ez));
+
     // Compute j_hat(0).
     std::cout << "Compute j_hat(0)." << std::endl;
-    redux_2x3v::eval_j_time_integral_Hf_exact_2x3v_fourier<order>(
+    redux_2x3v::eval_j_time_integral_Hf_exact_2x3v_fourier_mpi<order>(
                 0, jx_hat_re_electron, jx_hat_im_electron, jy_hat_re_electron, 
                 jy_hat_im_electron, jz_hat_re_electron, jz_hat_im_electron,
                 coeffs_Ex, coeffs_Ey, coeffs_Ez, coeffs_Bx, coeffs_By, coeffs_Bz, 
-                conf_electron);
+                conf_electron, &interpolant_electron->shells.indices);
 
-    redux_2x3v::eval_j_time_integral_Hf_exact_2x3v_fourier<order>(
+    redux_2x3v::eval_j_time_integral_Hf_exact_2x3v_fourier_mpi<order>(
                 0, jx_hat_re_ion, jx_hat_im_ion, jy_hat_re_ion, 
                 jy_hat_im_ion, jz_hat_re_ion, jz_hat_im_ion,
                 coeffs_Ex, coeffs_Ey, coeffs_Ez, coeffs_Bx, coeffs_By, coeffs_Bz, 
-                conf_ion);
+                conf_ion, &interpolant_ion->shells.indices);
 
     #pragma omp parallel for
     for(size_t l = 0; l < Nx*Ny; l++){
@@ -802,9 +885,9 @@ void periodically_restarted_nufi_maxwell_lie_exact_fourier_integral_aligned(size
     }
 
     std::cout << "First output." << std::endl;
-    std::ofstream stat_file("stats.txt");
-    std::ofstream kin_energy_entropy_file("kinetic_energy_and_entropy.txt");
-    std::ofstream placeholder_file("placeholder.txt");
+    auto stat_file=root_file("stats.txt");
+    auto kin_energy_entropy_file=root_file("kinetic_energy_and_entropy.txt");
+    auto placeholder_file=root_file("placeholder.txt");
     double kinetic_energy = 0.0;
     double entropy = 0.0;
     {
@@ -814,20 +897,20 @@ void periodically_restarted_nufi_maxwell_lie_exact_fourier_integral_aligned(size
         kinetic_energy_and_entropy_2x3v<double,order>(0, placeholder_file, coeffs_Ex, coeffs_Ey, coeffs_Ez, coeffs_Bx, coeffs_By, coeffs_Bz, conf_electron, conf_ion, kinetic_energy, entropy, true, 0, 1,1,plotting_N,plotting_N,1,plotting_N,plotting_N,1,true,"_uv");
     }
     kinetic_energy_and_entropy_2x3v<double,order>(0,kin_energy_entropy_file,coeffs_Ex,coeffs_Ey,coeffs_Ez,coeffs_Bx,coeffs_By,coeffs_Bz,conf_electron,conf_ion,kinetic_energy,entropy,false,0,Nx,Ny,Nu_e,Nv_e,Nw_e,Nu_i,Nv_i,Nw_i,false); 
-    do_stats_2x3v<double, order>(0,kinetic_energy,entropy,stat_file,coeffs_Ex,coeffs_Ey,coeffs_Ez,coeffs_Bx,coeffs_By,coeffs_Bz,conf_electron,false,0,plotting_N,plotting_N,true);
+    if (root()) do_stats_2x3v<double, order>(0,kinetic_energy,entropy,stat_file,coeffs_Ex,coeffs_Ey,coeffs_Ez,coeffs_Bx,coeffs_By,coeffs_Bz,conf_electron,false,0,plotting_N,plotting_N,true);
 
-    std::ofstream gle_file("gle.txt");
+    auto gle_file=root_file("gle.txt");
     double rho_integration_error = 0.0;
     gle_file << 0 << " " << 0 << " " << rho_integration_error << std::endl;
 
     // Test
-    redux_2x3v::eval_rho_ham_lie_Hf_HB_HE_2x3v<double, order>(
+    redux_2x3v::eval_rho_ham_lie_Hf_HB_HE_2x3v_velocity_mpi<order>(
                             0, rho_electron, coeffs_Ex, coeffs_Ey, coeffs_Ez, 
-                            coeffs_Bx, coeffs_By, coeffs_Bz, conf_electron);
+                            coeffs_Bx, coeffs_By, coeffs_Bz, conf_electron, interpolant_electron->shells.indices);
 
-    redux_2x3v::eval_rho_ham_lie_Hf_HB_HE_2x3v<double, order>(
+    redux_2x3v::eval_rho_ham_lie_Hf_HB_HE_2x3v_velocity_mpi<order>(
                             0, rho_ion, coeffs_Ex, coeffs_Ey, coeffs_Ez, 
-                            coeffs_Bx, coeffs_By, coeffs_Bz, conf_ion);
+                            coeffs_Bx, coeffs_By, coeffs_Bz, conf_ion, interpolant_ion->shells.indices);
     double rho_mean = 0.0;
     #pragma omp parallel for reduction(+:rho_mean)
     for (size_t i = 0; i < rho.size(); i++) {
@@ -840,7 +923,7 @@ void periodically_restarted_nufi_maxwell_lie_exact_fourier_integral_aligned(size
     for (size_t i = 0; i < rho.size(); i++) {
         rho[i] -= rho_mean;
     }
-    std::ofstream rho_str("rho_" + std::to_string(0*dt) + ".txt");
+    auto rho_str=root_file("rho_" + std::to_string(0*dt) + ".txt");
     double rho_sum = 0;
     double rho_e_sum = 0;
     double rho_i_sum = 0;
@@ -860,8 +943,8 @@ void periodically_restarted_nufi_maxwell_lie_exact_fourier_integral_aligned(size
     std::cout << " ---------------------------------- " << std::endl;
     double total_time = 0.0;
     size_t nt_r_curr = 1;
-    std::ofstream coeff_str("coeff_str.txt");
-    write_coeffs_to_disk<order>(0,coeff_str,coeffs_Ex,coeffs_Ey,coeffs_Ez,coeffs_Bx,coeffs_By,coeffs_Bz);
+    auto coeff_str=root_file("coeff_str.txt");
+    if (root()) write_coeffs_to_disk<order>(0,coeff_str,coeffs_Ex,coeffs_Ey,coeffs_Ez,coeffs_Bx,coeffs_By,coeffs_Bz);
 
 
     for (size_t n = 1; n <= Nt; n++) {
@@ -1110,23 +1193,29 @@ void periodically_restarted_nufi_maxwell_lie_exact_fourier_integral_aligned(size
         timer.reset();
 
 
-        redux_2x3v::eval_j_time_integral_Hf_exact_2x3v_fourier<order>(
+        synchronise_fields(nt_r_curr,stride_t,{&coeffs_Ex,&coeffs_Ey,&coeffs_Ez,&coeffs_Bx,&coeffs_By,&coeffs_Bz});
+        const double Ebound=electric_bound(nt_r_curr,stride_t,coeffs_Ex,coeffs_Ey,coeffs_Ez);
+        integrated_E+=dt*Ebound;
+        // If the original forecast is exceeded, grow before any f evaluation.
+        prepare_halos(integrated_E,integrated_E+halo_safety*(nt_restart-nt_r_curr)*dt*Ebound);
+
+        redux_2x3v::eval_j_time_integral_Hf_exact_2x3v_fourier_mpi<order>(
                                 nt_r_curr,
                                 jx_hat_re_electron,jx_hat_im_electron,
                                 jy_hat_re_electron,jy_hat_im_electron,
                                 jz_hat_re_electron,jz_hat_im_electron,
                                 coeffs_Ex,coeffs_Ey,coeffs_Ez,
                                 coeffs_Bx,coeffs_By,coeffs_Bz, 
-                                conf_electron);
+                                conf_electron, &interpolant_electron->shells.indices);
 
-        redux_2x3v::eval_j_time_integral_Hf_exact_2x3v_fourier<order>(
+        redux_2x3v::eval_j_time_integral_Hf_exact_2x3v_fourier_mpi<order>(
                         nt_r_curr,
                         jx_hat_re_ion,jx_hat_im_ion,
                         jy_hat_re_ion,jy_hat_im_ion,
                         jz_hat_re_ion,jz_hat_im_ion,
                         coeffs_Ex,coeffs_Ey,coeffs_Ez,
                         coeffs_Bx,coeffs_By,coeffs_Bz, 
-                        conf_ion);
+                        conf_ion, &interpolant_ion->shells.indices);
 
         #pragma omp parallel for
         for(size_t l = 0; l < Nx*Ny; l++){
@@ -1148,7 +1237,7 @@ void periodically_restarted_nufi_maxwell_lie_exact_fourier_integral_aligned(size
         total_time += time_for_step;
         std::cout << "Time step " << n << " took a total of " << time_for_step << " s." << std::endl;
 
-        write_coeffs_to_disk<order>(nt_r_curr,coeff_str,coeffs_Ex,coeffs_Ey,coeffs_Ez,coeffs_Bx,coeffs_By,coeffs_Bz);
+        if (root()) write_coeffs_to_disk<order>(nt_r_curr,coeff_str,coeffs_Ex,coeffs_Ey,coeffs_Ez,coeffs_Bx,coeffs_By,coeffs_Bz);
         
         // Statistics.
         bool comp_kin_energy = true;
@@ -1164,9 +1253,20 @@ void periodically_restarted_nufi_maxwell_lie_exact_fourier_integral_aligned(size
             kinetic_energy_and_entropy_2x3v<double,order>(nt_r_curr, kin_energy_entropy_file, coeffs_Ex, coeffs_Ey, coeffs_Ez, coeffs_Bx, coeffs_By, coeffs_Bz, conf_electron, conf_ion, kinetic_energy, entropy,true,n,Nx,Ny,Nu_e,Nv_e,Nw_e,Nu_i,Nv_i,Nw_i,false); 
         }
         bool plot_EB = (n % (10*steps_per_1) == 0);
-        do_stats_2x3v<double,order>(nt_r_curr,kinetic_energy,entropy,stat_file,coeffs_Ex, coeffs_Ey, coeffs_Ez, coeffs_Bx, coeffs_By, coeffs_Bz,conf_electron,true,n,plotting_N,plotting_N,plot_EB);
+        if (root()) do_stats_2x3v<double,order>(nt_r_curr,kinetic_energy,entropy,stat_file,coeffs_Ex, coeffs_Ey, coeffs_Ez, coeffs_Bx, coeffs_By, coeffs_Bz,conf_electron,true,n,plotting_N,plotting_N,plot_EB);
         
-        if(plot_EB){
+        if (plot_EB) {
+            // The serial driver was outputting the initial rho again here.
+            redux_2x3v::eval_rho_ham_lie_Hf_HB_HE_2x3v_velocity_mpi<order>(nt_r_curr,rho_electron,
+                coeffs_Ex,coeffs_Ey,coeffs_Ez,coeffs_Bx,coeffs_By,coeffs_Bz,conf_electron,interpolant_electron->shells.indices);
+            redux_2x3v::eval_rho_ham_lie_Hf_HB_HE_2x3v_velocity_mpi<order>(nt_r_curr,rho_ion,
+                coeffs_Ex,coeffs_Ey,coeffs_Ez,coeffs_Bx,coeffs_By,coeffs_Bz,conf_ion,interpolant_ion->shells.indices);
+            rho_mean=0;
+            for (size_t l=0; l<rho.size(); ++l) {rho[l]=rho_electron[l]+rho_ion[l]; rho_mean+=rho[l];}
+            rho_mean/=rho.size();
+            for (auto& value:rho) value-=rho_mean;
+        }
+        if(plot_EB && root()){
             std::ofstream rho_str("rho_" + std::to_string(n*dt) + ".txt");
             double rho_sum = 0;
             double rho_e_sum = 0;
@@ -1199,11 +1299,14 @@ void periodically_restarted_nufi_maxwell_lie_exact_fourier_integral_aligned(size
                 coeffs_Ex,coeffs_Ey,coeffs_Ez,coeffs_Bx,coeffs_By,coeffs_Bz,conf_electron);
             transport_restart_particles<order>(*interpolant_ion,nt_r_curr,
                 coeffs_Ex,coeffs_Ey,coeffs_Ez,coeffs_Bx,coeffs_By,coeffs_Bz,conf_ion);
+            integrated_E=0;
+            prepare_halos(0,halo_safety*nt_restart*dt*Ebound);
             const double timer_fill_restart_matrix=timer.elapsed();
             timer.reset();
             std::cout << "Particle transport/index rebuild took " << timer_fill_restart_matrix << " s.\n";
-            std::cout << "Fixed particle masses (e,i): " << interpolant_electron->mass()
-                      << " " << interpolant_ion->mass() << '\n';
+            const double mass_e=interpolant_electron->mass(), mass_i=interpolant_ion->mass();
+            std::cout << "Fixed particle masses (e,i): " << mass_e
+                      << " " << mass_i << '\n';
 
             #pragma omp parallel for
             for (size_t l = 0; l < stride_t; l++) {
@@ -1402,6 +1505,14 @@ void f_from_saved_coefficients(const std::string& filename,
 
 int main(int argc, char** argv)
 {
+    int provided;
+    MPI_Init_thread(&argc,&argv,MPI_THREAD_FUNNELED,&provided);
+    if (provided<MPI_THREAD_FUNNELED) MPI_Abort(MPI_COMM_WORLD,1);
+    MPI_Comm_rank(MPI_COMM_WORLD,&nufi::dim2::mpi_rank);
+    const bool postprocess=argc>1 && (std::string(argv[1])=="--current" || std::string(argv[1])=="--f");
+    if (postprocess && !nufi::dim2::root()) {MPI_Finalize(); return 0;}
+    if (!nufi::dim2::root()) std::cout.setstate(std::ios::badbit);
+    try {
     if (argc>1 && std::string(argv[1])=="--current") {
         std::vector<double> times;
         for (int i=8; i<argc; ++i) times.push_back(std::stod(argv[i]));
@@ -1432,5 +1543,10 @@ int main(int argc, char** argv)
     } else {
         nufi::dim2::periodically_restarted_nufi_maxwell_lie_exact_fourier_integral_aligned<4>(64);
     }
+    } catch (const std::exception& e) {
+        std::cerr << "Rank " << nufi::dim2::mpi_rank << ": " << e.what() << '\n';
+        MPI_Abort(MPI_COMM_WORLD,1);
+    }
+    MPI_Finalize();
     return 0;
 }

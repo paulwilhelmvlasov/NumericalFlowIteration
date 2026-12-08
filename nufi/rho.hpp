@@ -1592,6 +1592,29 @@ void eval_rho_ham_lie_Hf_HB_HE_2x3v_mpi(
     );
 }
 
+// Velocity-decomposed density: each quadrature point belongs to one shell.
+template<size_t order>
+void eval_rho_ham_lie_Hf_HB_HE_2x3v_velocity_mpi(size_t n, std::vector<double>& rho,
+    const std::vector<double>& cEx, const std::vector<double>& cEy, const std::vector<double>& cEz,
+    const std::vector<double>& cBx, const std::vector<double>& cBy, const std::vector<double>& cBz,
+    const config_t<double>& conf, const std::vector<size_t>& indices)
+{
+    rho.assign(conf.Nx*conf.Ny,0);
+    #pragma omp parallel for
+    for (size_t l=0; l<rho.size(); ++l) {
+        const double x=conf.x_min+(l%conf.Nx)*conf.dx, y=conf.y_min+(l/conf.Nx)*conf.dy;
+        double sum=0;
+        for (size_t a:indices) {
+            const double u=conf.u_min+(a/(conf.Nv*conf.Nw)+.5)*conf.du;
+            const double v=conf.v_min+((a/conf.Nw)%conf.Nv+.5)*conf.dv;
+            const double w=conf.w_min+(a%conf.Nw+.5)*conf.dw;
+            sum+=eval_f_nufi_ham_lie_Hf_HB_HE_2x3v<double,order>(n,x,y,u,v,w,cEx,cEy,cEz,cBx,cBy,cBz,conf);
+        }
+        rho[l]=conf.q*conf.du*conf.dv*conf.dw*sum;
+    }
+    MPI_Allreduce(MPI_IN_PLACE,rho.data(),static_cast<int>(rho.size()),MPI_DOUBLE,MPI_SUM,MPI_COMM_WORLD);
+}
+
 inline int fourier_mode_1d(size_t m, size_t N)
 {
     if (m <= N / 2) return static_cast<int>(m);
@@ -1741,6 +1764,7 @@ void eval_j_time_integral_Hf_exact_2x3v_fourier(
     fftw_free(buf);
 }
 
+
 template <size_t order>
 void eval_j_time_integral_Hf_exact_2x3v_fourier_mpi(
     size_t n_state,
@@ -1756,7 +1780,8 @@ void eval_j_time_integral_Hf_exact_2x3v_fourier_mpi(
     const std::vector<double>& coeffs_Bx,
     const std::vector<double>& coeffs_By,
     const std::vector<double>& coeffs_Bz,
-    const config_t<double>& conf)
+    const config_t<double>& conf,
+    const std::vector<size_t>* velocity_indices = nullptr)
 {
     int rank, size;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
@@ -1841,8 +1866,9 @@ void eval_j_time_integral_Hf_exact_2x3v_fourier_mpi(
         + chunk_size
         + (static_cast<size_t>(rank) < remainder ? 1 : 0);
 
-    for (size_t alpha = start_alpha; alpha < end_alpha; ++alpha) {
-        size_t tmp = alpha;
+    const size_t local_N = velocity_indices ? velocity_indices->size() : end_alpha-start_alpha;
+    for (size_t i = 0; i < local_N; ++i) {
+        size_t tmp = velocity_indices ? (*velocity_indices)[i] : start_alpha+i;
 
         const size_t iw = tmp % conf.Nw;
         tmp /= conf.Nw;
@@ -1959,6 +1985,7 @@ void eval_j_time_integral_Hf_exact_2x3v_fourier_mpi(
     jz_hat_im.assign(j_hat_global.begin() + off_jz_im,
                      j_hat_global.begin() + off_jz_im + Nxy);
 }
+
 
 namespace strang_2nd_order
 {
