@@ -10,6 +10,7 @@
 #include <iomanip>
 #include <fstream>
 #include <sstream>
+#include <vector>
 
 #include <armadillo>
 
@@ -28,123 +29,36 @@ namespace nufi
 namespace dim1
 {
 
-namespace electron_ion_shock
-{
-
-    const double mi = 1;
-    //const double me = 1.0/100.;
-    const double me = 1.0/25.;
-    const double vth_e = 1e-2;
-    const double vth_i = vth_e / 5 /* 1e-3 */;
-    const double B0z = 2.8e-2;
-    const double v_drift = 0.1;
-    const double Lx = 30;
-    const double xmin = 0;
-    const double xmax = Lx;
-    const double Ly = 1;
-    const double umin_e = -0.5;
-    const double umax_e = 0.5;
-    const double vmin_e = -0.5;
-    const double vmax_e = 0.5;
-    const double umin_i = -0.5;
-    const double umax_i = 0.5;
-    const double vmin_i = -0.25;
-    const double vmax_i = 0.25;
-
-    const double boundary_buffer = 5;
-    const double buffer_strength = 0.05;
-
-    double density_profile(double x)
-    {
-        double A_left = 0.5 * (1.0 + std::tanh((x - boundary_buffer) / buffer_strength));
-        double A_right = 0.5 * (1.0 + std::tanh((Lx - boundary_buffer - x) / buffer_strength));
-        return A_left * A_right;
-    }   
-
-    double drift_velocity(double x)
-    {
-        return -v_drift * std::tanh((x - 0.5 * Lx) / buffer_strength);
-    }
-
-    double E0_y(double x)
-    {
-        double density = density_profile(x);
-        double ux = drift_velocity(x);
-        return density * ux * B0z;
-    }  
-
-    double f0_e_1x2v(double x, double u, double v)
-    {
-        return density_profile(x) * maxwellian_1d(u-drift_velocity(x),vth_e) 
-                                    * maxwellian_1d(v,vth_e); 
-    }
-
-    double f0_i_1x2v(double x, double u, double v)
-    {
-        return density_profile(x) * maxwellian_1d(u-drift_velocity(x),vth_i) 
-                                    * maxwellian_1d(v,vth_i); 
-    }
-
-}
-
-
 arma::mat restart_matrix;
 
-// Kormann's Streaming Weibel Instability
-//const double Lx = 2*M_PI/0.2;
-/* const double umin = -0.5;
-const double umax = 0.5;
-const double vmin = -1.2;
-const double vmax = 1.2; */
-
-// Weak Landau
-/* const double Lx = 2*M_PI/0.5;
-const double umin = -5;
-const double umax = 5;
-const double vmin = -5;
-const double vmax = 5; */
-
-// TSI
-/* const double Lx = 2*M_PI/0.5;
-const double umin = -8;
-const double umax = 8;
-const double vmin = -5;
-const double vmax = 5; */
-
-// Paul & Fabio magnetic TSI (Filamentation instability) 
-const double trigger_k = 2;
+// Symmetric electron filamentation instability, with a neutralising ion background.
+constexpr bool mobile_ions = false;
+constexpr double trigger_k = 2;
 const double Lx = 2*M_PI/trigger_k;
-const double umin = -1;
-const double umax = 1;
-const double vmin = -1.2;
-const double vmax = 1.2;
+constexpr double umin = -1, umax = 1;
+constexpr double vmin = -1.2, vmax = 1.2;
+constexpr double v_beam = 0.4, vth_e = 0.1, beta = 1e-3;
+constexpr double me = 1, mi = 25; // Retain the original reduced mass ratio if ions are mobile.
+constexpr double vth_i = vth_e/5;
+constexpr double umin_e = umin, umax_e = umax, vmin_e = vmin, vmax_e = vmax;
+constexpr double umin_i = -0.5, umax_i = 0.5, vmin_i = -0.25, vmax_i = 0.25;
 
-// Fabio 1x2v shock
-/* const double Lx = electron_ion_shock::Lx;
-const double umin_e = electron_ion_shock::umin_e;
-const double umax_e = electron_ion_shock::umax_e;
-const double vmin_e = electron_ion_shock::vmin_e;
-const double vmax_e = electron_ion_shock::vmax_e;
-const double umin_i = electron_ion_shock::umin_i;
-const double umax_i = electron_ion_shock::umax_i;
-const double vmin_i = electron_ion_shock::vmin_i;
-const double vmax_i = electron_ion_shock::vmax_i; */
-
-const size_t Nx = 128;
+const size_t Nx = 64;
 
 // Single species
-const size_t Nu = 64;
-const size_t Nv = 64;
+const size_t Nu = Nx;
+const size_t Nv = Nx;
 
 // For multi-species:
-const size_t Nu_e = Nx;
-const size_t Nv_e = Nx;
+const size_t Nu_e = Nu;
+const size_t Nv_e = Nv;
 const size_t Nu_i = 256;
 const size_t Nv_i = 256;
 
-const size_t steps_per_1 = 20;
+// Maxwell splitting requires dt*k_max <= 2; dt=0.01 gives 1.28 here.
+const size_t steps_per_1 = 100;
 const double   dt = 1.0 / steps_per_1;
-const size_t Nt = 100/dt;
+const size_t Nt = 50/dt;
 
 bool strang_split = true;
 bool gauss_clean = true;
@@ -160,7 +74,7 @@ const size_t nv_e_r = Nv_e;
 const size_t nu_i_r = Nu_i;
 const size_t nv_i_r = Nv_i;
 
-size_t nt_restart = 20; // Set Nt+1 for a run without restarts.
+size_t nt_restart = 10; // Set Nt+1 for a run without restarts.
 
 const double dx_r = Lx / nx_r;
 
@@ -173,16 +87,16 @@ const double dv_r = (vmax - vmin) / nv_r;
 namespace conservative_fe_1x2v {
 
 constexpr size_t gauss_order = 4;
-constexpr size_t rank_f2 = 16;
+constexpr size_t rank_f2 = 15;
 constexpr bool low_rank = true;
 constexpr bool randomized_svd = true; // Reuse NuFI restart::randomized_svd_new.
-constexpr bool residual_from_corrected_f1 = true;
-// Independent FE restart grids. For the narrow shock distributions, these
-// should be refined in a convergence study; they are not the transport grids.
-constexpr size_t nu_e = 128, nv_e = 128;
-constexpr size_t nu_i = 256, nv_i = 128;
-constexpr double sigma_ue = 0.075, sigma_ve = 0.025;
-constexpr double sigma_ui = 0.075, sigma_vi = 0.015;
+constexpr bool residual_from_corrected_f1 = false;
+// Independent FE restart grids (not the transport quadrature grids).
+constexpr size_t nu_e = Nu_e, nv_e = Nv_e;
+constexpr size_t nu_i = nu_e, nv_i = nv_e;
+constexpr double sigma_ue = vth_e;
+const double sigma_ve = std::sqrt(vth_e*vth_e + v_beam*v_beam);
+constexpr double sigma_ui = vth_i, sigma_vi = vth_i;
 
 struct Basis {
     size_t first;
@@ -458,31 +372,6 @@ State electron_state, ion_state;
 double f_electron(double x,double u,double v) { return electron_state.eval(x,u,v); }
 double f_ion(double x,double u,double v) { return ion_state.eval(x,u,v); }
 
-// Exact truncated-Maxwellian mass for the currently selected shock setup.
-inline double normal_mass(double lo,double hi,double mean,double sigma)
-{
-    const double d=std::sqrt(2.0)*sigma;
-    return 0.5*(std::erf((hi-mean)/d)-std::erf((lo-mean)/d));
-}
-
-double initial_mass_shock(bool electron,size_t nx)
-{
-    const double mass_v=normal_mass(electron ? vmin_e : vmin_i,
-        electron ? vmax_e : vmax_i,0.0,
-        electron ? electron_ion_shock::vth_e : electron_ion_shock::vth_i);
-    const double sig=electron ? electron_ion_shock::vth_e : electron_ion_shock::vth_i;
-    const double xstep=Lx/nx;
-    double total=0.0;
-    for(size_t i=0;i<nx;++i) {
-        const double x=i*xstep;
-        const double mu=electron_ion_shock::drift_velocity(x);
-        const double prob_u=normal_mass(electron ? umin_e : umin_i,
-            electron ? umax_e : umax_i,mu,sig);
-        total+=electron_ion_shock::density_profile(x)*prob_u*mass_v;
-    }
-    return xstep*total;
-}
-
 template<typename Eval>
 State make_restart(const Velocity& vel,const Spatial& spatial,double x0,double Lx,
                    double initial_mass,Eval&& evaluate)
@@ -731,84 +620,33 @@ real f0(real x, real u) noexcept
 template <typename real>
 real f0_1x2v(real x, real u, real v) noexcept
 {
-    using std::sin;
-    using std::cos;
-    using std::exp;
-
-    // Kormann Streaming Weibel instability 
-    real omega = 0.1/std::sqrt(2);
-    real theta = 0.2;
-    real beta = 1e-3;
-    real v0_1 = 0.5;
-    real v0_2 = -0.1;
-    real delta = 1.0/6.0;
-
-    return maxwellian_1d(u,omega) 
-            * ( delta*maxwellian_1d(v-v0_1,omega) 
-            + (1-delta)*maxwellian_1d(v-v0_2,omega) );
-
-    // Weak Landau Damping
-    /* real alpha = 0.01;
-    real k = 0.5;
-    return (1 + alpha * std::cos(k*x)) * maxwellian_1d(u,1.0) * maxwellian_1d(v,1.0); */
-
-    // TSI
-    /* real alpha = 0.01;
-    real k = 0.5;
-    return (1 + alpha * std::cos(k*x)) * u*u * maxwellian_1d(u,1.0) * maxwellian_1d(v,1.0); */
-
-    // Paul & Fabio magnetic TSI (Filamentation instability) 
-    /* real v_beam = 0.4;
-    real vth = 0.1;
-    return 0.5 * (maxwellian_2d<real>(u,v-v_beam,vth) + maxwellian_2d<real>(u,v+v_beam,vth)); */
+    return 0.5*(maxwellian_2d<real>(u,v-v_beam,vth_e)
+              + maxwellian_2d<real>(u,v+v_beam,vth_e));
 }
 
 template <typename real>
 real f0_electron_1x2v(real x, real u, real v) noexcept
 {
-    return electron_ion_shock::f0_e_1x2v(x,u,v);
+    return f0_1x2v(x,u,v);
 }
 
 template <typename real>
 real f0_ion_1x2v(real x, real u, real v) noexcept
 {
-    return electron_ion_shock::f0_i_1x2v(x,u,v);
+    return maxwellian_2d<real>(u,v,vth_i);
 }
 
 template <typename real>
 arma::Col<real> E0(real x, real y, real z)
 {
-    // Kormann Streaming & Filamentation instability
-    //return  arma::Col<real>({0, 0, 0});
-
-    // Weak Landau & TSI
-    /* constexpr real alpha = 1e-2;
-    constexpr real k     = 0.5;
-    return  arma::Col<real>({-alpha / k * std::sin(k*x), 0, 0}); */
-
-    // Fabio (non-relativistic) electron-ion shock
-    return  arma::Col<real>({0, electron_ion_shock::E0_y(x), 0});
+    return arma::Col<real>({0,0,0});
 }
 
 template <typename real>
 arma::Col<real> B0(real x, real y, real z)
 {
-    // Kormann's Streaming Weibel instability
-    /* constexpr real theta = 0.2;
-    constexpr real beta = 1e-3;
-    return arma::Col<real>({0, 0, beta*std::sin(theta*x)}); */
-
-    // Filamentation instability
-    /* constexpr real beta = 1e-3;
-    return arma::Col<real>({0, 0, beta*std::sin(trigger_k*x)}); */
-
-    // Electro-static: Landau Damping & TSI
-    //return arma::Col<real>({0, 0, 0});
-
-    // Electro-static: Landau Damping & TSI
-    return arma::Col<real>({0, 0, electron_ion_shock::B0z});
+    return arma::Col<real>({0,0,beta*std::sin(trigger_k*x)});
 }
-
 
 template<typename real, size_t order>
 void do_stats_1x2v(size_t nt, double kinetic_energy, double entropy, std::ofstream& stat_file, 
@@ -2290,7 +2128,7 @@ void kinetic_energy_and_entropy_1x2v_multispecies_with_plotting(
     std::vector<double> f_i_values;
     if(plot_f){
         f_e_values.resize(nx_plot*nu_e_plot*nv_e_plot);
-        f_i_values.resize(nx_plot*nu_i_plot*nv_i_plot);
+        if(mobile_ions) f_i_values.resize(nx_plot*nu_i_plot*nv_i_plot);
     }
 
     kin_energy_electron = 0;
@@ -2332,34 +2170,36 @@ void kinetic_energy_and_entropy_1x2v_multispecies_with_plotting(
     double l1_norm_ion = 0;
     double l2_norm_ion = 0;
 
-    #pragma omp parallel for collapse(3) reduction(+:kin_energy_ion,entropy_ion,l1_norm_ion,l2_norm_ion)
-    for(size_t ix = 0; ix < nx_plot; ix++)
-    for(size_t iu = 0; iu < nu_i_plot; iu++)
-    for(size_t iv = 0; iv < nv_i_plot; iv++){
-        double x = (ix + 0.5)*dx_plot;
-        double u = conf_ion.u_min + (iu + 0.5)*du_i_plot;
-        double v = conf_ion.v_min + (iv + 0.5)*dv_i_plot;
+    if(mobile_ions) {
+        #pragma omp parallel for collapse(3) reduction(+:kin_energy_ion,entropy_ion,l1_norm_ion,l2_norm_ion)
+        for(size_t ix = 0; ix < nx_plot; ix++)
+        for(size_t iu = 0; iu < nu_i_plot; iu++)
+        for(size_t iv = 0; iv < nv_i_plot; iv++){
+            double x = (ix + 0.5)*dx_plot;
+            double u = conf_ion.u_min + (iu + 0.5)*du_i_plot;
+            double v = conf_ion.v_min + (iv + 0.5)*dv_i_plot;
 
-        double f = periodic::redux_1x2v::strang_2nd_order::eval_f_nufi_ham_strang_HE_HB_Hf_HB_HE_1x2v<real,order>(nt, x, u, v, coeffs_Ex, coeffs_Ey, coeffs_Bz, conf_ion );
+            double f = periodic::redux_1x2v::strang_2nd_order::eval_f_nufi_ham_strang_HE_HB_Hf_HB_HE_1x2v<real,order>(nt, x, u, v, coeffs_Ex, coeffs_Ey, coeffs_Bz, conf_ion );
 
-        kin_energy_ion += (u*u + v*v) * f;
-        if(f > 1e-16){
-            entropy_ion += f * std::log(f);
+            kin_energy_ion += (u*u + v*v) * f;
+            if(f > 1e-16){
+                entropy_ion += f * std::log(f);
+            }
+
+            l1_norm_ion += std::abs(f);
+            l2_norm_ion += f*f;
+
+            if(plot_f){
+                f_i_values[ix + nx_plot*(iu + nu_i_plot*iv)] = f;
+            }
         }
 
-        l1_norm_ion += std::abs(f);
-        l2_norm_ion += f*f;
-
-        if(plot_f){
-            f_i_values[ix + nx_plot*(iu + nu_i_plot*iv)] = f;
-        }
+        dplot = dx_plot*du_i_plot*dv_i_plot;
+        kin_energy_ion *= 0.5*conf_ion.m*dplot;
+        entropy_ion *= dplot;
+        l1_norm_ion *= dplot;
+        l2_norm_ion = std::sqrt(dplot*l2_norm_ion);
     }
-
-    dplot = dx_plot*du_i_plot*dv_i_plot;
-    kin_energy_ion *= 0.5*conf_ion.m*dplot;
-    entropy_ion *= dplot;
-    l1_norm_ion *= dplot;
-    l2_norm_ion = std::sqrt(dplot*l2_norm_ion);
 
     stat_file << std::setprecision(15) << t << " " 
             << kin_energy_electron << " " << kin_energy_ion << " " 
@@ -2381,10 +2221,10 @@ void kinetic_energy_and_entropy_1x2v_multispecies_with_plotting(
 
             #pragma omp section
             {
-                std::ofstream f_i_str("f_i_" + std::to_string(t) + name_add + ".txt");
-
-                for (size_t l = 0; l < nx_plot * nu_i_plot * nv_i_plot; ++l) {
-                    f_i_str << f_i_values[l] << '\n';
+                if(mobile_ions) {
+                    std::ofstream f_i_str("f_i_" + std::to_string(t) + name_add + ".txt");
+                    for (size_t l = 0; l < nx_plot * nu_i_plot * nv_i_plot; ++l)
+                        f_i_str << f_i_values[l] << '\n';
                 }
             }
         }
@@ -2475,16 +2315,17 @@ void periodically_restarted_nufi_maxwell_strang_exact_fourier_integral_aligned_m
     fe::Spatial restart_x(Nx,Lx/Nx);
     fe::Velocity restart_e(umin_e,umax_e,vmin_e,vmax_e,
         fe::nu_e,fe::nv_e,fe::sigma_ue,fe::sigma_ve);
-    fe::Velocity restart_i(umin_i,umax_i,vmin_i,vmax_i,
+    std::unique_ptr<fe::Velocity> restart_i;
+    if(mobile_ions) restart_i=std::make_unique<fe::Velocity>(umin_i,umax_i,vmin_i,vmax_i,
         fe::nu_i,fe::nv_i,fe::sigma_ui,fe::sigma_vi);
-    const double target_mass_e=fe::initial_mass_shock(true,Nx);
-    const double target_mass_i=fe::initial_mass_shock(false,Nx);
+    // Unit density for each species. With fixed ions, rho_i=+1 and J_i=0.
+    const double target_mass_e=Lx, target_mass_i=Lx;
     std::ofstream restart_log("maxwell_restart_moments.txt");
     restart_log << "# t species M0 sourceM restartM sourceJu restartJu sourceJv restartJv "
                    "sourceK restartK rank relativeLRerror f2momentDefect\n";
     std::cout << "Conservative 1x2v FE restarts: ntr=" << nt_restart
               << ", ranks=" << fe::rank_f2 << ", e=(" << fe::nu_e << "," << fe::nv_e
-              << "), i=(" << fe::nu_i << "," << fe::nv_i << ")\n";
+              << "), mobile ions=" << std::boolalpha << mobile_ions << "\n";
 
     // Set up config.
     config_t<double> conf_electron(Nx, Nu_e, Nt, dt, 0, Lx, umin_e, umax_e, &f0);
@@ -2492,7 +2333,7 @@ void periodically_restarted_nufi_maxwell_strang_exact_fourier_integral_aligned_m
     conf_electron.v_min = vmin_e;
     conf_electron.v_max = vmax_e;
     conf_electron.dv = (vmax_e - vmin_e) / Nv_e;
-    conf_electron.m = electron_ion_shock::me;
+    conf_electron.m = me;
     conf_electron.q = -1;
     conf_electron.f0_1x2v = f0_electron_1x2v;
 
@@ -2501,7 +2342,7 @@ void periodically_restarted_nufi_maxwell_strang_exact_fourier_integral_aligned_m
     conf_ion.v_min = vmin_i;
     conf_ion.v_max = vmax_i;
     conf_ion.dv = (vmax_i - vmin_i) / Nv_i;
-    conf_ion.m = electron_ion_shock::mi;
+    conf_ion.m = mi;
     conf_ion.q = 1;
     conf_ion.f0_1x2v = f0_ion_1x2v;
 
@@ -2577,10 +2418,13 @@ void periodically_restarted_nufi_maxwell_strang_exact_fourier_integral_aligned_m
             coeffs_Ex, coeffs_Ey, coeffs_Bz, conf_electron
         );
 
-        periodic::redux_1x2v::strang_2nd_order::eval_j_time_integral_Hf_exact_1x2v_fourier<order>(
-            nt_r_curr, jx_i_hat_re, jx_i_hat_im, jy_i_hat_re, jy_i_hat_im,
-            coeffs_Ex, coeffs_Ey, coeffs_Bz, conf_ion
-        );
+        // With immobile ions the zero-initialised ion current remains zero.
+        if(mobile_ions) {
+            periodic::redux_1x2v::strang_2nd_order::eval_j_time_integral_Hf_exact_1x2v_fourier<order>(
+                nt_r_curr, jx_i_hat_re, jx_i_hat_im, jy_i_hat_re, jy_i_hat_im,
+                coeffs_Ex, coeffs_Ey, coeffs_Bz, conf_ion
+            );
+        }
 
         #pragma omp parallel for
         for(size_t l = 0; l < Nx; l++){
@@ -2792,10 +2636,16 @@ void periodically_restarted_nufi_maxwell_strang_exact_fourier_integral_aligned_m
         total_time += time_for_step;
         std::cout << "Time step " << n << " took a total of " << time_for_step << " s." << std::endl;
 
-        kinetic_energy_and_entropy_1x2v_multispecies_with_plotting<double,order>(nt_r_curr,kin_energy_entropy_file,coeffs_Ex,coeffs_Ey,coeffs_Bz,conf_electron,conf_ion,kinetic_energy_electron,entropy_electron,kinetic_energy_ion,entropy_ion,true,n,Nx,Nu_e,Nv_e,Nu_i,Nv_i,false);
+        bool with_f_plot = (n % (10*steps_per_1) == 0);
+        if(with_f_plot){
+            kinetic_energy_and_entropy_1x2v_multispecies_with_plotting<double,order>(nt_r_curr,kin_energy_entropy_file,coeffs_Ex,coeffs_Ey,coeffs_Bz,conf_electron,conf_ion,kinetic_energy_electron,entropy_electron,kinetic_energy_ion,entropy_ion,true,n,512,512,512,Nu_i,Nv_i,true);
+        } else {
+            kinetic_energy_and_entropy_1x2v_multispecies_with_plotting<double,order>(nt_r_curr,kin_energy_entropy_file,coeffs_Ex,coeffs_Ey,coeffs_Bz,conf_electron,conf_ion,kinetic_energy_electron,entropy_electron,kinetic_energy_ion,entropy_ion,true,n,Nx,Nu_e,Nv_e,Nu_i,Nv_i,false);
+        }        
         kinetic_energy = kinetic_energy_electron + kinetic_energy_ion;
         entropy = entropy_electron + entropy_ion;
-        do_stats_1x2v<double, order>(nt_r_curr, kinetic_energy, entropy, stat_file, coeffs_Ex, coeffs_Ey, coeffs_Bz, conf, true, n, 128, (n % (steps_per_1) == 0));
+        bool with_EB_plot = false;
+        do_stats_1x2v<double, order>(nt_r_curr, kinetic_energy, entropy, stat_file, coeffs_Ex, coeffs_Ey, coeffs_Bz, conf, true, n, 128, with_EB_plot);
 
         std::cout << "Do stats took: " << double(timer.elapsed()) << " s." << std::endl;
         std::cout << " ---------------------------------- " << std::endl;
@@ -2805,12 +2655,14 @@ void periodically_restarted_nufi_maxwell_strang_exact_fourier_integral_aligned_m
             // Build both states using the old characteristics, then switch bases.
             auto next_e=fe::make_restart(restart_e,restart_x,conf.x_min,conf.Lx,
                 target_mass_e,eval_f_t_electron);
-            auto next_i=fe::make_restart(restart_i,restart_x,conf.x_min,conf.Lx,
-                target_mass_i,eval_f_t_ion);
+            if(mobile_ions) {
+                auto next_i=fe::make_restart(*restart_i,restart_x,conf.x_min,conf.Lx,
+                    target_mass_i,eval_f_t_ion);
+                fe::ion_state=std::move(next_i);
+                fe::log_restart("ions",n*dt,fe::ion_state,restart_log);
+            }
             fe::electron_state=std::move(next_e);
-            fe::ion_state=std::move(next_i);
             fe::log_restart("electrons",n*dt,fe::electron_state,restart_log);
-            fe::log_restart("ions",n*dt,fe::ion_state,restart_log);
 
             double timer_fill_restart_matrix = timer.elapsed();
             timer.reset();
@@ -2824,7 +2676,7 @@ void periodically_restarted_nufi_maxwell_strang_exact_fourier_integral_aligned_m
             }
 
             conf_electron.f0_1x2v = fe::f_electron;
-            conf_ion.f0_1x2v = fe::f_ion;
+            if(mobile_ions) conf_ion.f0_1x2v = fe::f_ion;
 
             nt_r_curr = 1;
             double timer_copy_coeff = timer.elapsed();
@@ -2850,15 +2702,6 @@ void periodically_restarted_nufi_maxwell_strang_exact_fourier_integral_aligned_m
 
 int main(int argc, char** argv)
 {
-    //nufi::dim1::periodically_restarted_nufi_maxwell_lie_fBE_aligned<4>();
-
-    /* if(nufi::dim1::strang_split){
-        nufi::dim1::periodically_restarted_nufi_maxwell_strang_exact_fourier_integral_aligned<4>();
-    }else{
-        nufi::dim1::periodically_restarted_nufi_maxwell_lie_exact_fourier_integral_aligned<4>();
-    } */
-
     nufi::dim1::periodically_restarted_nufi_maxwell_strang_exact_fourier_integral_aligned_multispecies<4>();
-
     return 0;
 }
