@@ -996,14 +996,16 @@ void periodically_restarted_nufi_maxwell_lie_exact_fourier_integral_aligned(size
     auto placeholder_file=root_file("placeholder.txt");
     double kinetic_energy = 0.0;
     double entropy = 0.0;
-    {
+/*     {
         // Plotting:
         kinetic_energy_and_entropy_2x3v<double,order>(0, placeholder_file, coeffs_Ex, coeffs_Ey, coeffs_Ez, coeffs_Bx, coeffs_By, coeffs_Bz, conf_electron, conf_ion, kinetic_energy, entropy, true, 0, plotting_N,plotting_N,1,1,1,1,1,1,true,"_xy");
         kinetic_energy_and_entropy_2x3v<double,order>(0, placeholder_file, coeffs_Ex, coeffs_Ey, coeffs_Ez, coeffs_Bx, coeffs_By, coeffs_Bz, conf_electron, conf_ion, kinetic_energy, entropy, true, 0, plotting_N,1,plotting_N,1,1,plotting_N,1,1,true,"_xu");
         kinetic_energy_and_entropy_2x3v<double,order>(0, placeholder_file, coeffs_Ex, coeffs_Ey, coeffs_Ez, coeffs_Bx, coeffs_By, coeffs_Bz, conf_electron, conf_ion, kinetic_energy, entropy, true, 0, 1,1,plotting_N,plotting_N,1,plotting_N,plotting_N,1,true,"_uv");
-    }
+    } */
     kinetic_energy_and_entropy_2x3v<double,order>(0,kin_energy_entropy_file,coeffs_Ex,coeffs_Ey,coeffs_Ez,coeffs_Bx,coeffs_By,coeffs_Bz,conf_electron,conf_ion,kinetic_energy,entropy,false,0,Nx,Ny,Nu_e,Nv_e,Nw_e,Nu_i,Nv_i,Nw_i,false); 
-    if (root()) do_stats_2x3v<double, order>(0,kinetic_energy,entropy,stat_file,coeffs_Ex,coeffs_Ey,coeffs_Ez,coeffs_Bx,coeffs_By,coeffs_Bz,conf_electron,false,0,plotting_N,plotting_N,true);
+    if (root()) {
+        do_stats_2x3v<double, order>(0,kinetic_energy,entropy,stat_file,coeffs_Ex,coeffs_Ey,coeffs_Ez,coeffs_Bx,coeffs_By,coeffs_Bz,conf_electron,false,0,plotting_N,plotting_N,false);
+    } 
 
     auto gle_file=root_file("gle.txt");
     double rho_integration_error = 0.0;
@@ -1346,8 +1348,8 @@ void periodically_restarted_nufi_maxwell_lie_exact_fourier_integral_aligned(size
         if (root()) write_coeffs_to_disk<order>(nt_r_curr,coeff_str,coeffs_Ex,coeffs_Ey,coeffs_Ez,coeffs_Bx,coeffs_By,coeffs_Bz);
         
         // Statistics.
-        bool comp_kin_energy = true;
-        //bool comp_kin_energy = (n % (2*steps_per_1) == 0);
+        //bool comp_kin_energy = true;
+        bool comp_kin_energy = (n % (1*steps_per_1) == 0);
         bool plot_f = false; //(n % (2*steps_per_1) == 0);
         if(comp_kin_energy){
             if(plot_f){
@@ -1358,7 +1360,7 @@ void periodically_restarted_nufi_maxwell_lie_exact_fourier_integral_aligned(size
             // Check resolution:
             kinetic_energy_and_entropy_2x3v<double,order>(nt_r_curr, kin_energy_entropy_file, coeffs_Ex, coeffs_Ey, coeffs_Ez, coeffs_Bx, coeffs_By, coeffs_Bz, conf_electron, conf_ion, kinetic_energy, entropy,true,n,Nx,Ny,Nu_e,Nv_e,Nw_e,Nu_i,Nv_i,Nw_i,false); 
         }
-        bool plot_EB = (n % (10*steps_per_1) == 0);
+        bool plot_EB = (n % (10*steps_per_1) == 0) && false;
         if (root()) do_stats_2x3v<double,order>(nt_r_curr,kinetic_energy,entropy,stat_file,coeffs_Ex, coeffs_Ey, coeffs_Ez, coeffs_Bx, coeffs_By, coeffs_Bz,conf_electron,true,n,plotting_N,plotting_N,plot_EB);
         
         if (plot_EB) {
