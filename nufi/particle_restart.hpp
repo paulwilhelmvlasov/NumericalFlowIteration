@@ -127,7 +127,7 @@ struct particle_hat_2x3v {
     void rebuild() {
         if (particles.size()>std::numeric_limits<uint32_t>::max())
             throw std::overflow_error("Too many particles for uint32_t cell index.");
-        // A radial shell is not a Cartesian box. Allocate spatial CSR blocks only
+        // Allocate spatial CSR blocks only
         // for velocity cells containing owned or halo particles (including clamped edge bins).
         const size_t absent=std::numeric_limits<size_t>::max();
         velocity_cell.assign(nu*nv*nw,absent);
@@ -208,49 +208,92 @@ private:
     }
 };
 
-// Shells partition the original Cartesian quadrature, not a spherical quadrature.
-// Cuts are chosen from its sorted radii, approximately balancing quadrature work.
-struct radial_shells {
+// Cartesian boxes partition the midpoint quadrature; exterior boxes own
+// transported particles outside the original velocity domain as well.
+struct cartesian_boxes {
     int rank=0, size=1;
-    std::vector<double> cuts;
+    std::array<int,3> dims={1,1,1};
+    std::array<std::vector<double>,3> cuts;
     std::vector<size_t> indices;
 
-    static double radius(double u,double v,double w) noexcept { return std::hypot(u,v,w); }
-    int owner(double r) const noexcept {
-        return int(std::upper_bound(cuts.begin(),cuts.end(),r)-cuts.begin());
+    int coordinate(int axis,double x) const noexcept {
+        return int(std::upper_bound(cuts[axis].begin(),cuts[axis].end(),x)-cuts[axis].begin());
     }
-    bool owns(double u,double v,double w) const noexcept { return owner(radius(u,v,w))==rank; }
-    double lower(int r) const noexcept { return r==0?0:cuts[r-1]; }
-    double upper(int r) const noexcept { return r==size-1?std::numeric_limits<double>::infinity():cuts[r]; }
+    int rank_of(int i,int j,int k) const noexcept { return (i*dims[1]+j)*dims[2]+k; }
+    std::array<int,3> coordinates(int r) const noexcept {
+        return {r/(dims[1]*dims[2]),(r/dims[2])%dims[1],r%dims[2]};
+    }
+    int owner(double u,double v,double w) const noexcept {
+        return rank_of(coordinate(0,u),coordinate(1,v),coordinate(2,w));
+    }
+    bool owns(double u,double v,double w) const noexcept { return owner(u,v,w)==rank; }
+    double lower(int axis,int c) const noexcept {
+        return c==0?-std::numeric_limits<double>::infinity():cuts[axis][c-1];
+    }
+    double upper(int axis,int c) const noexcept {
+        return c==dims[axis]-1?std::numeric_limits<double>::infinity():cuts[axis][c];
+    }
 
     template<class Config>
-    void initialise(const Config& conf) {
+    void initialise(const Config& conf,std::array<int,3> requested={0,0,0}) {
         MPI_Comm_rank(MPI_COMM_WORLD,&rank);
         MPI_Comm_size(MPI_COMM_WORLD,&size);
-        std::vector<double> radii;
-        radii.reserve(conf.Nu*conf.Nv*conf.Nw);
-        for (size_t iu=0; iu<conf.Nu; ++iu)
-        for (size_t iv=0; iv<conf.Nv; ++iv)
-        for (size_t iw=0; iw<conf.Nw; ++iw)
-            radii.push_back(radius(conf.u_min+(iu+.5)*conf.du,conf.v_min+(iv+.5)*conf.dv,conf.w_min+(iw+.5)*conf.dw));
-        auto sorted=radii;
-        std::sort(sorted.begin(),sorted.end());
-        cuts.clear(); indices.clear();
-        for (int r=1; r<size; ++r) {
-            const size_t k=sorted.size()*size_t(r)/size_t(size);
-            cuts.push_back(k==0?sorted.front():sorted[k-1]+.5*(sorted[k]-sorted[k-1]));
+        dims=requested;
+        int fixed=1;
+        for (int d:dims) if (d>0) {
+            if (d>size/fixed) throw std::invalid_argument("Invalid Cartesian MPI grid.");
+            fixed*=d;
         }
-        for (size_t a=0; a<radii.size(); ++a) if (owner(radii[a])==rank) indices.push_back(a);
+        if (size%fixed || (dims[0] && dims[1] && dims[2] && fixed!=size))
+            throw std::invalid_argument("Cartesian MPI grid must divide the rank count.");
+        if (MPI_Dims_create(size,3,dims.data())!=MPI_SUCCESS)
+            throw std::runtime_error("MPI_Dims_create failed.");
+        const std::array<size_t,3> N={conf.Nu,conf.Nv,conf.Nw};
+        const std::array<double,3> origin={conf.u_min,conf.v_min,conf.w_min};
+        const std::array<double,3> h={conf.du,conf.dv,conf.dw};
+        for (int a=0;a<3;++a) {
+            if (size_t(dims[a])>N[a]) throw std::invalid_argument("More MPI boxes than quadrature points along a velocity axis.");
+            cuts[a].clear();
+            for (int j=1;j<dims[a];++j)
+                cuts[a].push_back(origin[a]+(N[a]*size_t(j)/size_t(dims[a]))*h[a]);
+        }
+        indices.clear();
+        for (size_t iu=0;iu<N[0];++iu)
+        for (size_t iv=0;iv<N[1];++iv)
+        for (size_t iw=0;iw<N[2];++iw)
+            if (owns(origin[0]+(iu+.5)*h[0],origin[1]+(iv+.5)*h[1],origin[2]+(iw+.5)*h[2]))
+                indices.push_back(iw+N[2]*(iv+N[1]*iu));
     }
 };
 
+// Integrated bounds on the vector field norm and on its three components.
+// For B, axis[a] instead bounds the norm of the component perpendicular to a.
+struct field_bounds {
+    double norm=0;
+    std::array<double,3> axis={0,0,0};
+    void add(double dt,const field_bounds& b) noexcept {
+        norm+=dt*b.norm;
+        for (int a=0;a<3;++a) axis[a]+=dt*b.axis[a];
+    }
+};
+
+// Bound displacement of a backward characteristic starting at speed <= vmax.
+// E kicks increase speed by at most |q/m| integral |E|. Rotations preserve
+// speed, and |d v_a/d angle| <= speed * |B_perp,a|/|B|.
+inline std::array<double,3> cartesian_displacement(double vmax,double qom,
+    const field_bounds& E,const field_bounds& B,double epsilon=0) noexcept {
+    const double kick=qom*E.norm, speed=vmax+kick;
+    std::array<double,3> d;
+    for (int a=0;a<3;++a)
+        d[a]=std::min(qom*E.axis[a]+speed*qom*B.axis[a],2*vmax+kick)+epsilon;
+    return d;
+}
+
 struct particle_hat_2x3v_mpi : particle_hat_2x3v {
     using particle_hat_2x3v::particle_hat_2x3v;
-    radial_shells shells;
+    cartesian_boxes boxes;
     size_t n_owned=0;
-    double halo=-1, covered_min2=0, covered_max2=0;
-
-    double kernel_radius() const noexcept { return std::hypot(h[2],h[3],h[4]); }
+    std::array<double,3> halo={-1,-1,-1}, covered_lo={}, covered_hi={};
     double owned_mass() const noexcept {
         double sum=0;
         for (size_t i=0; i<n_owned; ++i) sum+=particles[i].mass;
@@ -271,16 +314,16 @@ struct particle_hat_2x3v_mpi : particle_hat_2x3v {
 
     template<class Distribution,class Density>
     void initialise(Distribution&& f0,Density&& rho0,double cutoff,double reference) {
-        initialise_owned(f0,rho0,cutoff,reference,[&](double u,double v,double w){return shells.owns(u,v,w);});
+        initialise_owned(f0,rho0,cutoff,reference,[&](double u,double v,double w){return boxes.owns(u,v,w);});
         n_owned=particles.size();
     }
 
     // Exchange only unique owned particles. One copy per destination, even if a
-    // halo spans several shells. Counts/displacements are in particles, not doubles.
+    // halo spans several boxes. Counts/displacements are in particles, not doubles.
     template<class Destinations>
     std::vector<particle> exchange(Destinations&& destinations) const {
         static_assert(sizeof(particle)==6*sizeof(double));
-        const int P=shells.size;
+        const int P=boxes.size;
         std::vector<size_t> counts(P,0);
         for (size_t i=0; i<n_owned; ++i)
             destinations(particles[i],[&](int r){++counts[r];});
@@ -308,30 +351,42 @@ struct particle_hat_2x3v_mpi : particle_hat_2x3v {
         return received;
     }
 
-    void refresh_halo(double width) {
+    void refresh_halo(const std::array<double,3>& width) {
         particles.resize(n_owned);
         auto received=exchange([&](const particle& p,auto emit) {
-            const double r=shells.radius(p.u,p.v,p.w);
-            const int first=shells.owner(std::max(0.0,r-width));
-            const int last=shells.owner(r+width);
-            for (int j=first; j<=last; ++j)
-                if (j!=shells.rank && shells.lower(j)<shells.upper(j)) emit(j);
+            const std::array<double,3> v={p.u,p.v,p.w};
+            std::array<int,3> first,last;
+            for (int a=0;a<3;++a) {
+                first[a]=boxes.coordinate(a,v[a]-width[a]);
+                last[a]=boxes.coordinate(a,v[a]+width[a]);
+            }
+            for (int i=first[0];i<=last[0];++i)
+            for (int j=first[1];j<=last[1];++j)
+            for (int k=first[2];k<=last[2];++k) {
+                const int dest=boxes.rank_of(i,j,k);
+                if (dest!=boxes.rank) emit(dest);
+            }
         });
         particles.insert(particles.end(),received.begin(),received.end());
         halo=width;
-        const double margin=halo-kernel_radius();
-        const double lo=std::max(0.0,shells.lower(shells.rank)-margin);
-        const double hi=shells.upper(shells.rank)+margin;
-        const double eps=64*std::numeric_limits<double>::epsilon();
-        const double lo_safe=std::max(0.0,lo-eps*std::max(1.0,lo));
-        const double hi_safe=hi+eps*std::max(1.0,hi);
-        covered_min2=lo_safe*lo_safe; covered_max2=hi_safe*hi_safe;
+        const auto c=boxes.coordinates(boxes.rank);
+        for (int a=0;a<3;++a) {
+            const double margin=halo[a]-h[a+2];
+            covered_lo[a]=boxes.lower(a,c[a])-margin;
+            covered_hi[a]=boxes.upper(a,c[a])+margin;
+        }
         rebuild();
     }
 
-    void ensure_halo(double radial_displacement,double forecast=0) {
-        const double required=kernel_radius()+radial_displacement;
-        if (required>halo) refresh_halo(kernel_radius()+std::max(radial_displacement,forecast));
+    void ensure_halo(const std::array<double,3>& displacement,const std::array<double,3>& forecast={0,0,0}) {
+        bool grow=halo[0]<0;
+        std::array<double,3> width;
+        for (int a=0;a<3;++a) {
+            // No exchange or coverage restriction along an unsplit axis.
+            if (boxes.dims[a]>1 && h[a+2]+displacement[a]>halo[a]) grow=true;
+            width[a]=std::max(halo[a],h[a+2]+std::max(displacement[a],forecast[a]));
+        }
+        if (grow) refresh_halo(width);
     }
 
     template<class Flow>
@@ -344,23 +399,26 @@ struct particle_hat_2x3v_mpi : particle_hat_2x3v {
             particles[i].y=wrap(particles[i].y,ymin,Ly);
         }
         auto received=exchange([&](const particle& p,auto emit) {
-            const int dest=shells.owner(shells.radius(p.u,p.v,p.w));
-            if (dest!=shells.rank) emit(dest);
+            const int dest=boxes.owner(p.u,p.v,p.w);
+            if (dest!=boxes.rank) emit(dest);
         });
         size_t keep=0;
         for (const auto& p:particles)
-            if (shells.owner(shells.radius(p.u,p.v,p.w))==shells.rank) particles[keep++]=p;
+            if (boxes.owner(p.u,p.v,p.w)==boxes.rank) particles[keep++]=p;
         particles.resize(keep);
         particles.insert(particles.end(),received.begin(),received.end());
-        n_owned=particles.size(); halo=-1; // driver builds the next interval's halo
+        n_owned=particles.size(); halo={-1,-1,-1}; // driver builds the next interval's halo
     }
 
     double eval(double x,double y,double u,double v,double w) const noexcept {
-        const double r2=u*u+v*v+w*w;
-        if (halo<0 || !(r2>=covered_min2 && r2<=covered_max2) || !std::isfinite(r2)) {
-            // No MPI from OpenMP threads (MPI_THREAD_FUNNELED). Never silently use an incomplete halo.
-            std::fprintf(stderr,"NuFI-PIC: rank %d has an insufficient radial halo (r=%.17g, margin=%.17g).\n",shells.rank,std::sqrt(r2),halo-kernel_radius());
-            std::abort();
+        const std::array<double,3> vel={u,v,w};
+        for (int a=0;a<3;++a) {
+            if (halo[a]<0 || !std::isfinite(vel[a]) || vel[a]<covered_lo[a] || vel[a]>covered_hi[a]) {
+                // No MPI from OpenMP threads (MPI_THREAD_FUNNELED).
+                std::fprintf(stderr,"NuFI-PIC: rank %d insufficient Cartesian halo, axis=%d, v=%.17g, interval=[%.17g,%.17g].\n",
+                    boxes.rank,a,vel[a],covered_lo[a],covered_hi[a]);
+                std::abort();
+            }
         }
         return particle_hat_2x3v::eval(x,y,u,v,w);
     }
