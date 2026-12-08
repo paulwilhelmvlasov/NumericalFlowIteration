@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -10,6 +11,7 @@
 #include <vector>
 #include <limits>
 #include <initializer_list>
+#include <map>
 #include <mpi.h>
 
 #include <armadillo>
@@ -218,24 +220,125 @@ const double umin_i = -initial_conditions::velocity_max_i, umax_i = initial_cond
 const double vmin_i = umin_i, vmax_i = umax_i;
 const double wmin_i = umin_i, wmax_i = umax_i;
 
-// Careful: Electrons and ions must have the same underlying spatial (x,y) grid!
-const size_t Nx = 16;
-const size_t Ny = 64;
-const size_t Nu_e = 12;
-const size_t Nv_e = Nu_e;
-const size_t Nw_e = Nu_e;
-const size_t Nu_i = Nu_e;
-const size_t Nv_i = Nv_e;
-const size_t Nw_i = Nw_e;
-const size_t steps_per_1 = 20;
-const double dt = 1.0/steps_per_1;
-const size_t Nt = std::llround(initial_conditions::t_final/dt);
+// Electrons and ions share the spatial grid. Velocity quadrature and particle
+// sampling are independent; particle spatial sampling defaults to the field grid.
+size_t Nx = 16, Ny = 64;
+size_t Nu_e = 12, Nv_e = 12, Nw_e = 12;
+size_t Nu_i = 12, Nv_i = 12, Nw_i = 12;
+size_t steps_per_1 = 20;
+double dt = 1.0/steps_per_1;
+size_t Nt = std::llround(initial_conditions::t_final/dt);
 
 size_t nt_restart = 5;
-// Particle sampling and CSR cell widths.
-const size_t np_x = Nx, np_y = Ny;
-const size_t np_u = 8, np_v = 8, np_w = 8;
-const double particle_relative_density_cutoff = 1e-3;
+size_t np_x = Nx, np_y = Ny;
+size_t np_u = 8, np_v = 8, np_w = 8;
+double particle_relative_density_cutoff = 1e-3;
+
+void print_simulation_help()
+{
+    std::cout << R"(Simulation options (all optional):
+  --nt_per_step N              Steps per unit physical time [20], dt = 1/N
+  --Nt_final N                 Total number of time steps
+  --t_final T                  Physical final time [benchmark default]
+                               Use either --Nt_final or --t_final
+  --Nx N --Ny N                Shared spatial field grid [16, 64]
+  --Nu N --Nv N --Nw N          Velocity quadrature for both species [12 each]
+  --Nu_e N --Nv_e N --Nw_e N    Electron-specific quadrature overrides
+  --Nu_i N --Nv_i N --Nw_i N    Ion-specific quadrature overrides
+  --nt_restart N               Restart stride in time steps [5]
+  --restart_stride N           Alias for --nt_restart
+  --np_x N --np_y N            Particle spatial sampling [Nx, Ny]
+  --np_u N --np_v N --np_w N    Particle velocity sampling [8 each, both species]
+  --cutoff X                   Relative initial spatial density cutoff [1e-3]
+  --help                       Show this help
+Existing --current and --f postprocessing modes are unchanged.
+)";
+}
+
+void parse_simulation_parameters(int argc, char** argv)
+{
+    std::map<std::string,std::string> options;
+    for (int i=1; i<argc; ++i) {
+        const std::string key=argv[i];
+        if (key.rfind("--",0)!=0 || i+1==argc)
+            throw std::invalid_argument("Expected --option value: "+key);
+        if (!options.emplace(key,argv[++i]).second)
+            throw std::invalid_argument("Repeated option: "+key);
+    }
+
+    auto integer=[&](const std::string& key,size_t& value) {
+        auto it=options.find(key);
+        if (it==options.end()) return false;
+        const auto& str=it->second;
+        if (str.empty() || str.find_first_not_of("0123456789")!=std::string::npos)
+            throw std::invalid_argument("Expected a positive integer for "+key);
+        const auto n=std::stoull(str);
+        if (!n || n>std::numeric_limits<size_t>::max())
+            throw std::invalid_argument("Invalid positive integer for "+key);
+        value=size_t(n);
+        options.erase(it);
+        return true;
+    };
+    auto number=[&](const std::string& key,double& value) {
+        auto it=options.find(key);
+        if (it==options.end()) return false;
+        size_t pos=0;
+        const double x=std::stod(it->second,&pos);
+        if (pos!=it->second.size() || !std::isfinite(x))
+            throw std::invalid_argument("Invalid real number for "+key);
+        value=x;
+        options.erase(it);
+        return true;
+    };
+
+    integer("--nt_per_step",steps_per_1);
+    dt=1.0/steps_per_1;
+    double t_final=initial_conditions::t_final;
+    const bool has_steps=integer("--Nt_final",Nt);
+    const bool has_time=number("--t_final",t_final);
+    if (has_steps && has_time)
+        throw std::invalid_argument("Use either --Nt_final or --t_final, not both.");
+    if (!has_steps) {
+        const double n=t_final/dt;
+        if (!(n>=0.5) || n>=double(std::numeric_limits<long long>::max()))
+            throw std::invalid_argument("Final time must give a positive, representable number of steps.");
+        Nt=size_t(std::llround(n));
+    }
+
+    integer("--Nx",Nx); integer("--Ny",Ny);
+    integer("--Nu",Nu_e); Nu_i=Nu_e;
+    integer("--Nv",Nv_e); Nv_i=Nv_e;
+    integer("--Nw",Nw_e); Nw_i=Nw_e;
+    integer("--Nu_e",Nu_e); integer("--Nv_e",Nv_e); integer("--Nw_e",Nw_e);
+    integer("--Nu_i",Nu_i); integer("--Nv_i",Nv_i); integer("--Nw_i",Nw_i);
+
+    const bool has_restart=integer("--nt_restart",nt_restart);
+    if (integer("--restart_stride",nt_restart) && has_restart)
+        throw std::invalid_argument("Use only one restart stride option.");
+    np_x=Nx; np_y=Ny;
+    integer("--np_x",np_x); integer("--np_y",np_y);
+    integer("--np_u",np_u); integer("--np_v",np_v); integer("--np_w",np_w);
+    number("--cutoff",particle_relative_density_cutoff);
+    if (particle_relative_density_cutoff<0 || particle_relative_density_cutoff>=1)
+        throw std::invalid_argument("--cutoff must be in [0,1).");
+    if (!options.empty())
+        throw std::invalid_argument("Unknown simulation option: "+options.begin()->first);
+}
+
+void print_simulation_parameters()
+{
+    std::cout << std::setprecision(16)
+              << "Simulation parameters:\n"
+              << "  nt_per_step=" << steps_per_1 << ", dt=" << dt
+              << ", Nt_final=" << Nt << ", t_final=" << Nt*dt << '\n'
+              << "  Nx=" << Nx << ", Ny=" << Ny << '\n'
+              << "  Electron quadrature: " << Nu_e << 'x' << Nv_e << 'x' << Nw_e << '\n'
+              << "  Ion quadrature: " << Nu_i << 'x' << Nv_i << 'x' << Nw_i << '\n'
+              << "  Particle sampling (both species): " << np_x << 'x' << np_y << 'x'
+              << np_u << 'x' << np_v << 'x' << np_w << '\n'
+              << "  Restart stride=" << nt_restart << ", cutoff=" << particle_relative_density_cutoff
+              << std::endl;
+}
 
 std::unique_ptr<nufi::restart::particle_hat_2x3v_mpi> interpolant_electron;
 std::unique_ptr<nufi::restart::particle_hat_2x3v_mpi> interpolant_ion;
@@ -271,8 +374,16 @@ inline void synchronise_fields(size_t n,size_t stride,std::initializer_list<std:
 // All ranks have identical field coefficients and use the same halo width.
 inline void prepare_halos(double integrated_E,double forecast_E=0) {
     const double padding=1e-10; // floating-point allowance for rotations and shell boundaries
-    interpolant_electron->ensure_halo(integrated_E/initial_conditions::m_e+padding,forecast_E/initial_conditions::m_e+padding);
-    interpolant_ion->ensure_halo(integrated_E/initial_conditions::m_i+padding,forecast_E/initial_conditions::m_i+padding);
+    auto prepare=[&](auto& cloud, double mass, const char* species) {
+        const double old_halo=cloud.halo;
+        cloud.ensure_halo(integrated_E/mass+padding,forecast_E/mass+padding);
+        if (cloud.halo!=old_halo)
+            std::fprintf(stderr,"Halo rank %d (%s): shell=[%.6g, %.6g), width=%.6g, owned=%zu, halo=%zu\n",
+                mpi_rank,species,cloud.shells.lower(mpi_rank),cloud.shells.upper(mpi_rank),cloud.halo,
+                cloud.n_owned,cloud.particles.size()-cloud.n_owned);
+    };
+    prepare(*interpolant_electron,initial_conditions::m_e,"e");
+    prepare(*interpolant_ion,initial_conditions::m_i,"i");
 }
 
 double eval_f_electron_with_interpolant(double x, double y, double u, double v, double w)
@@ -607,11 +718,6 @@ void kinetic_energy_and_entropy_2x3v(size_t nt, std::ofstream& stat_file,
     }
 }
 
-config_t<double> conf_electron(Nx, Ny, Nu_e, Nv_e, Nt, dt, xmin, xmax, ymin, ymax, 
-                        umin_e, umax_e, vmin_e, vmax_e, &f0);
-config_t<double> conf_ion(Nx, Ny, Nu_i, Nv_i, Nt, dt, xmin, xmax, ymin, ymax, 
-                        umin_i, umax_i, vmin_i, vmax_i, &f0_i);
-                       
 inline int fourier_mode_1d(size_t m, size_t N)
 {
     if (m <= N / 2) return static_cast<int>(m);
@@ -685,7 +791,7 @@ void periodically_restarted_nufi_maxwell_lie_exact_fourier_integral_aligned(size
               << ", Lx=" << Lx << ", Ly=" << Ly << ", B0=" << initial_conditions::Bpeak
               << ", t_final=" << Nt*dt << '\n';
     // Set up the electron and ion Maxwell and velocity quadrature grids.
-    conf_electron = config_t<double>(Nx, Ny, Nu_e, Nv_e, Nt, dt, xmin, xmax, ymin, ymax, umin_e, umax_e, vmin_e, vmax_e, &f0);
+    config_t<double> conf_electron(Nx, Ny, Nu_e, Nv_e, Nt, dt, xmin, xmax, ymin, ymax, umin_e, umax_e, vmin_e, vmax_e, &f0);
     conf_electron.Nw = Nw_e;
     conf_electron.w_min = wmin_e;
     conf_electron.w_max = wmax_e;
@@ -693,7 +799,7 @@ void periodically_restarted_nufi_maxwell_lie_exact_fourier_integral_aligned(size
     conf_electron.q = -1;
     conf_electron.m = initial_conditions::m_e;
 
-    conf_ion = config_t<double>(Nx, Ny, Nu_i, Nv_i, Nt, dt, xmin, xmax, ymin, ymax, umin_i, umax_i, vmin_i, vmax_i, &f0_i);
+    config_t<double> conf_ion(Nx, Ny, Nu_i, Nv_i, Nt, dt, xmin, xmax, ymin, ymax, umin_i, umax_i, vmin_i, vmax_i, &f0_i);
     conf_ion.Nw = Nw_i;
     conf_ion.w_min = wmin_i;
     conf_ion.w_max = wmax_i;
@@ -1540,7 +1646,11 @@ int main(int argc, char** argv)
             std::stoul(argv[9]),std::stoul(argv[10]),
             xmin_plot,xmax_plot,ymin_plot,ymax_plot,
             umin_plot,umax_plot,vmin_plot,vmax_plot,wmin_plot,wmax_plot);
+    } else if (argc==2 && std::string(argv[1])=="--help") {
+        nufi::dim2::print_simulation_help();
     } else {
+        nufi::dim2::parse_simulation_parameters(argc,argv);
+        nufi::dim2::print_simulation_parameters();
         nufi::dim2::periodically_restarted_nufi_maxwell_lie_exact_fourier_integral_aligned<4>(64);
     }
     } catch (const std::exception& e) {
